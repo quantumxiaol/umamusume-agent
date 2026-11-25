@@ -1,0 +1,33 @@
+{
+  "speakerId": "akikawa_yayoi",
+  "audio": {
+    "file": "reference.wav",
+    "source": "Original game voice, extracted locally; same reference used for the reviewed Aston Machan Valentine delivery.",
+    "charaId": 9002,
+    "voiceId": 260010,
+    "cueSheet": "snd_voi_transfer_900200",
+    "cueId": 2,
+    "durationSeconds": 8.268666666666666,
+    "sha256": "386e9d61ba55f0fa34a51f827391e69760e86c842d7131867f39099aae6a8e90",
+    "referenceTextFile": "reference_jp.txt",
+    "referenceTextSha256": "bc8d00f5fb93eb204210b7d907649262c36a00465e4fb6d3975544413bfb50da",
+    "translationFile": "reference_zh.txt",
+    "validatedDialogueCount": 8,
+    "recommendedFishStyleTag": "[confident]"
+  },
+  "image": {
+    "file": "ZF_Akikawa-Yayoi.png",
+    "sourcePage": "https://umamusume.jp/character/akikawayayoi",
+    "sourceUrl": "https://images.microcms-assets.io/assets/973fc097984b400db8729642ddff5938/36796474515b4273a1a37f854b36e359/akikawayayoi_01.png",
+    "width": 1125,
+    "height": 1980,
+    "transparentBackground": true,
+    "unmodifiedOfficialImage": true,
+    "sha256": "5749ea465fae1ec9bd942d51de77fc84ee6ae71381054d41f091a2d1aeb1cf90"
+  },
+  "usage": {
+    "speakerId": "akikawa_yayoi",
+    "spriteVariant": "ZF",
+    "speakerLabel": "秋川理事长"
+  }
+}

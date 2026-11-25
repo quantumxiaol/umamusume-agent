@@ -26,7 +26,7 @@
     "ref_audio_path": "reference.mp3",
     "ref_text_path": "reference_jp.txt",
     "language_code": "ja-JP",
-    "sample_rate": 48000
+    "sample_rate": 22050
   },
   "metadata": {
     "cv": "藤井ゆきよ",
