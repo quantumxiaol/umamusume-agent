@@ -18,6 +18,8 @@ from .models import (
     TTSCharacterProfile,
     TTSContextEvent,
     TTSSubmitRequest,
+    TTS_MAX_CONTEXT_EVENTS,
+    tts_context_start,
 )
 
 
@@ -114,7 +116,6 @@ class _TranslationThread:
     profile_hash: str
     messages: list[dict[str, Any]]
     context_fingerprints: list[str] = field(default_factory=list)
-    seen_event_ids: set[str] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used_at: float = field(default_factory=time.monotonic)
 
@@ -216,32 +217,30 @@ class JapaneseDialoguePreparer:
         thread = self._thread_for(request)
         async with thread.lock:
             thread.last_used_at = time.monotonic()
-            incoming_fingerprints = [
-                self._event_fingerprint(event)
-                for event in request.context_events
-            ]
+            events = request.context_events[tts_context_start(len(request.context_events)):]
+            incoming_fingerprints = [self._event_fingerprint(event) for event in events]
             previous_fingerprints = thread.context_fingerprints
             context_is_append_only = (
                 len(incoming_fingerprints) >= len(previous_fingerprints)
                 and incoming_fingerprints[: len(previous_fingerprints)]
                 == previous_fingerprints
             )
-            if not context_is_append_only:
+            # Repeated dubbing of the same events also accumulates request/reply pairs.
+            appended = len(events) - len(previous_fingerprints)
+            if not context_is_append_only or len(thread.messages) + appended + 2 > 3 * TTS_MAX_CONTEXT_EVENTS:
                 # Editing, regenerating, importing, or trimming dialogue history
                 # invalidates the dynamic translation prefix. Keep only the
                 # stable persona/cast system message and rebuild public context.
                 thread.messages = [thread.messages[0]]
                 thread.context_fingerprints = []
-                thread.seen_event_ids.clear()
 
             for event, fingerprint in zip(
-                request.context_events[len(thread.context_fingerprints):],
+                events[len(thread.context_fingerprints):],
                 incoming_fingerprints[len(thread.context_fingerprints):],
             ):
                 thread.messages.append(
                     {"role": "user", "content": _render_context_event(event)}
                 )
-                thread.seen_event_ids.add(event.event_id)
                 thread.context_fingerprints.append(fingerprint)
 
             request_message = {
@@ -270,7 +269,7 @@ class JapaneseDialoguePreparer:
                         raw,
                         first_error,
                     )
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 # A failed translation must not poison the append-only prefix
                 # used by later utterances from the same speaker.
                 del thread.messages[request_start:]

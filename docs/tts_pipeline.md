@@ -89,6 +89,11 @@ Japanese names, cast, reference text, and speaking constraints. Previously
 unseen public events are appended in timeline order. When supported, the stable
 prefix receives provider `cache_control` metadata.
 
+The backend sends at most 64 recent timeline positions per utterance, advancing
+the start by 48 positions when the window fills. The next request reuses the
+new prefix. Repeated translations also rebuild the dynamic thread before it
+would exceed 192 messages. Dialogue archives retain the complete story.
+
 Idle translation threads and excess anonymous-browser threads are removed by
 `TTS_TRANSLATION_THREAD_TTL_SECONDS` and `TTS_TRANSLATION_MAX_THREADS`.
 
@@ -120,15 +125,16 @@ MCP tools:
 - `tts_health()`
 
 The FastAPI facade exposes job status, cancellation, and an owner-scoped audio
-endpoint. Ownership uses the same browser-generated `user_uuid` isolation as
-dialogue/director history.
+endpoint. Each request uses the private `X-User-Token` header. Public character
+previews use `GET /audio?character=…` and serve the recording configured in the card.
 
 ## Audio and browser storage
 
 The browser polls job status and shows a play button only after `ready`. It does
 not autoplay. Local browser history stores only lightweight `job_id` and status
 metadata; it never stores audio Blob/Base64 data or the short-lived audio URL.
-After refresh it queries the job again to recover a playable URL.
+On playback it fetches the job audio with its credential. The player releases
+the temporary Blob URL after playback or when the message leaves the screen.
 
 The frontend keeps polling through `queued`, `translating`, `validating`,
 `synthesizing`, and `downloading`, and updates the same message card when the

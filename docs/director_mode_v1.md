@@ -23,8 +23,14 @@ Director mode is a separate multi-character scene layer. It reuses
   character action or dialogue.
 - Scene history is text-only. Each browser stores its full public scene snapshot
   and memory checkpoints atomically in IndexedDB, scoped by `user_uuid` and scene ID.
-  Only the small scene index and active ID stay in `localStorage`. Old snapshots
-  migrate on read; the old copy is removed only after a successful database write.
+  The scene list shows 30 entries at a time. Older scenes remain accessible
+  through “显示更多场景”. The browser can discover them from IndexedDB keys
+  even if its localStorage index is missing. Automatic upgrade preserves the
+  original archives under the legacy UUID.
+- Opening a saved scene displays its local timeline before contacting HF. A
+  fresh Space can resume from the public snapshot under the same scene ID.
+  If HF has a shorter or different timeline, the user can continue the local
+  version under a new scene ID while preserving both originals.
 - The backend also writes a best-effort JSONL copy under `outputs/director`.
   With the same prompt configuration and character cards, JSONL can exactly
   rebuild every prompt thread while the Space filesystem survives; the browser
@@ -218,6 +224,7 @@ generation to avoid downloading a partially updated turn.
 - `GET /director/sessions/{session_id}`
 - `DELETE /director/sessions/{session_id}`
 - `GET /director/history`
+- `GET /director/history/{session_id}/restored` reads the operator-restored copy without replacing a live scene.
 - `POST /director/history/{session_id}/resume`
 - `DELETE /director/history/{session_id}`
 - `POST /director/turn`
@@ -238,11 +245,12 @@ place, and returns the incremented `revision`. When voice is enabled, the new
 revision receives a distinct TTS idempotency key. The browser cancels the old
 job before calling this endpoint.
 
-Session reads, turns, and deletes include `user_uuid`. Browser recovery accepts
+Session reads, turns, recovery, and deletes require the browser's private
+`X-User-Token` header. The backend derives the owner UUID from the credential
+and checks any supplied `user_uuid` against it. Browser recovery accepts
 only public events, validates the cast and final scene state, reloads each
-character card on the backend, and rejects hidden director events. This UUID is
-browser-instance isolation rather than account authentication: clearing browser
-storage or copying a UUID changes that boundary.
+character card on the backend, and rejects hidden director events. Clearing
+site data removes the credential and the local recovery copy.
 
 Deleting an in-memory session ends the current browser scene but keeps its
 browser and JSONL history. Deleting the corresponding history removes the

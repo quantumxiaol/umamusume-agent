@@ -1,6 +1,7 @@
 """FastAPI application factory, router assembly and lifecycle."""
 import asyncio
 import logging
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -10,11 +11,12 @@ from starlette.middleware.cors import CORSMiddleware
 from ..dialogue.models import EVENT_SCHEMA_VERSION
 from .dialogue_routes import create_dialogue_router
 from .director_routes import create_director_router
-from .http_utils import require_valid_user_uuid
+from .identity import Owner
 from .middleware import install_api_protection
 from .body_limit import RequestBodyLimitMiddleware
 from ..input_limits import MAX_INPUT_CHARS, MAX_TURN_EVENTS, MAX_HISTORY_BYTES
 from .services import ServerServices, build_services
+from .sessions import cleanup_scenes
 from .stage_routes import create_stage_router
 from .tts_routes import create_tts_router
 
@@ -26,7 +28,7 @@ class _CorsApp(FastAPI):
         # Keep the FastAPI API (state/router/lifespan), but wrap even its outer
         # ServerErrorMiddleware so 401/429/413 and unexpected 500s all have CORS.
         return CORSMiddleware(
-            super().build_middleware_stack(), allow_origins=['*'], allow_credentials=True,
+            super().build_middleware_stack(), allow_origins=['*'],
             allow_methods=['*'], allow_headers=['*'], expose_headers=['Retry-After'],
         )
 
@@ -41,7 +43,30 @@ def create_app(*, services: ServerServices | None = None) -> FastAPI:
     settings = services.settings
     store = services.session_store
     cleanup_interval = max(5, settings.DIALOGUE_SESSION_CLEANUP_INTERVAL_SECONDS)
-    app = _CorsApp(title="Umamusume-Dialogue-Server", version="0.2.0")
+    scene_ttl = settings.DIRECTOR_SESSION_TTL_SECONDS
+
+    async def cleanup_sessions():
+        while True:
+            await asyncio.sleep(cleanup_interval)
+            store.cleanup_expired()
+            cleanup_scenes(services.director_sessions, scene_ttl)
+            cleanup_scenes(services.stage_sessions, scene_ttl)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(cleanup_sessions()) if max(store.ttl_seconds, scene_ttl) > 0 else None
+        app.state.session_cleanup_task = task
+        try:
+            yield
+        finally:
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            for session in list(store.sessions.values()):
+                session.mark_closed("server_shutdown")
+
+    app = _CorsApp(title="Umamusume-Dialogue-Server", version="0.2.0", lifespan=lifespan)
     app.state.services = services
     app.add_middleware(RequestBodyLimitMiddleware)
     install_api_protection(app, settings=settings)
@@ -68,47 +93,6 @@ def create_app(*, services: ServerServices | None = None) -> FastAPI:
         usage_tracker=services.usage_tracker,
     ))
 
-    async def session_cleanup_worker():
-        logger.info(
-            "Session cleanup worker started: ttl=%ss, interval=%ss",
-            store.ttl_seconds, cleanup_interval,
-        )
-        try:
-            while True:
-                await asyncio.sleep(cleanup_interval)
-                store.cleanup_expired()
-        except asyncio.CancelledError:
-            logger.info("Session cleanup worker stopped")
-            raise
-
-    @app.on_event("startup")
-    async def startup_session_cleanup():
-        logger.info(
-            "DeepSeek usage tracker %s (scope=current backend instance)",
-            "enabled" if services.usage_tracker.enabled else "disabled",
-        )
-        if store.ttl_seconds <= 0:
-            logger.info("Session TTL disabled, cleanup worker not started")
-            app.state.session_cleanup_task = None
-            return
-        app.state.session_cleanup_task = asyncio.create_task(session_cleanup_worker())
-
-    @app.on_event("shutdown")
-    async def shutdown_session_cleanup():
-        task = getattr(app.state, "session_cleanup_task", None)
-        if not task:
-            for session in list(store.sessions.values()):
-                session.mark_closed("server_shutdown")
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        finally:
-            for session in list(store.sessions.values()):
-                session.mark_closed("server_shutdown")
-
     @app.get("/")
     async def root():
         """根路径"""
@@ -123,6 +107,7 @@ def create_app(*, services: ServerServices | None = None) -> FastAPI:
         """Expose additive protocol features for independently deployed clients."""
         return {
             "dialogue_api_version": 2,
+            "browser_owner_token": 1,
             "input_limits": {"max_input_chars": MAX_INPUT_CHARS, "max_turn_events": MAX_TURN_EVENTS,
                              "max_history_bytes": MAX_HISTORY_BYTES},
             "dialogue_events": EVENT_SCHEMA_VERSION,
@@ -154,11 +139,10 @@ def create_app(*, services: ServerServices | None = None) -> FastAPI:
         }
 
     @app.get("/usage/recent")
-    async def recent_llm_usage(user_uuid: str):
+    async def recent_llm_usage(owner: Owner):
         """Return this browser's in-memory DeepSeek usage, never account balance."""
 
-        normalized_user_uuid = require_valid_user_uuid(user_uuid)
-        return services.usage_tracker.snapshot(user_uuid=normalized_user_uuid)
+        return services.usage_tracker.snapshot(user_uuid=owner)
 
 
     app.include_router(create_dialogue_router(
@@ -168,5 +152,5 @@ def create_app(*, services: ServerServices | None = None) -> FastAPI:
         voice_service=services.voice_service, usage_tracker=services.usage_tracker,
         settings=settings,
     ))
-    app.include_router(create_tts_router(voice_service=services.voice_service))
+    app.include_router(create_tts_router(voice_service=services.voice_service, character_manager=services.character_manager))
     return app

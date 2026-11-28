@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastapi import FastAPI
 
-from tests.server_support import test_settings
+from tests.server_support import AUTH_A, USER_A, test_settings
 from tests import test_director_service as fixtures
 from umamusume_agent.dialogue.compaction_runtime import CompactionError
 from umamusume_agent.dialogue.compaction_runtime import CompactionRuntime
@@ -42,7 +42,7 @@ class SceneCompactionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.service = self.make_service(self.root / 'original')
         self.session = await self.service.create_session(
-            user_uuid='00000000-0000-4000-8000-000000000001',
+            user_uuid=USER_A,
             template_id='test_scene', character_names=['角色A', '角色B'],
         )
         self.summarize = AsyncMock(return_value='已确认：角色A和角色B约好明天与训练员再到跑道训练；两人听到了公开约定。')
@@ -279,8 +279,8 @@ class SceneCompactionTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_compaction_failure_logs_both_stage_and_http_error(self):
         self.summarize.side_effect = CompactionError('模拟摘要失败')
         app = FastAPI()
-        app.include_router(create_director_router(service=self.service, sessions={self.session.session_id: self.session}, session_ttl_seconds=0))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        app.include_router(create_director_router(service=self.service, sessions={(USER_A, self.session.session_id): self.session}, session_ttl_seconds=0))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test', headers=AUTH_A) as client:
             with self.assertLogs('umamusume_agent', level='ERROR') as logs:
                 response = await client.post('/director/turn_stream', json={
                     'session_id': self.session.session_id, 'user_uuid': self.session.user_uuid,
@@ -317,8 +317,8 @@ class SceneCompactionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_progress_precedes_input_and_nonstream_includes_memory(self):
         app = FastAPI()
-        app.include_router(create_director_router(service=self.service, sessions={self.session.session_id: self.session}, session_ttl_seconds=0))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        app.include_router(create_director_router(service=self.service, sessions={(USER_A, self.session.session_id): self.session}, session_ttl_seconds=0))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test', headers=AUTH_A) as client:
             payload = {'session_id': self.session.session_id, 'user_uuid': self.session.user_uuid, 'events': [{'content': '继续'}]}
             response = await client.post('/director/turn_stream', json=payload)
             self.assertEqual(response.status_code, 200)
@@ -367,7 +367,7 @@ class SceneCompactionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(count=count):
                 self.service = self.make_service(self.root / f'stage-{count}', stage=True)
                 self.session = await self.service.create_session(
-                    user_uuid='00000000-0000-4000-8000-000000000001', template_id='test_scene',
+                    user_uuid=USER_A, template_id='test_scene',
                     character_names=['角色A', '角色B'][:count],
                 )
                 self.service.compactor.runtime.summarize = self.summarize

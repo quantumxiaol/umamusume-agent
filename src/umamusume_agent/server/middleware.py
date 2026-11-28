@@ -1,8 +1,9 @@
 """Application-local API authentication and rate limiting."""
 import asyncio
 import hashlib
+import hmac
 import logging
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from math import ceil
 from time import monotonic
 from typing import Optional
@@ -10,6 +11,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 
 from ..llm_diagnostics import llm_request_scope
 
@@ -17,9 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 def _get_client_ip(request: Request) -> str:
-    forwarded_for = request.headers.get("x-forwarded-for", "")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip() or "unknown"
+    # Uvicorn resolves forwarded addresses only for its configured trusted peers.
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
@@ -40,7 +40,7 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
         "/director/turn_stream",
         "/stage/turn",
     }
-    _rate_limit_buckets: dict[str, deque[float]] = defaultdict(deque)
+    _rate_limit_buckets: OrderedDict[str, deque[float]] = OrderedDict()
     _rate_limit_lock = asyncio.Lock()
 
     def _requires_api_key(request: Request) -> bool:
@@ -51,8 +51,6 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
         path = request.url.path
         if path in API_AUTH_EXEMPT_PATHS:
             return False
-        if path.startswith("/tts/jobs/") and path.endswith("/audio"):
-            return False
         return True
 
     async def _check_rate_limit(request: Request) -> Optional[JSONResponse]:
@@ -62,33 +60,32 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
         path = request.url.path
         if request.method == "OPTIONS":
             return None
-        if (
-            path in API_AUTH_EXEMPT_PATHS
-            or (
-                path.startswith("/tts/jobs/")
-                and path.endswith("/audio")
-            )
-        ):
+        if path in API_AUTH_EXEMPT_PATHS:
             return None
 
         client_ip = _get_client_ip(request)
-        is_chat = path in _CHAT_ENDPOINTS
+        is_chat = path in _CHAT_ENDPOINTS or (path.startswith("/director/sessions/") and path.endswith("/regenerate"))
         bucket_key = f"{client_ip}:{'chat' if is_chat else 'default'}"
         max_requests = API_CHAT_RATE_LIMIT_MAX_REQUESTS if is_chat else API_RATE_LIMIT_MAX_REQUESTS
-        now = monotonic()
-
         async with _rate_limit_lock:
-            bucket = _rate_limit_buckets[bucket_key]
+            now = monotonic()
+            # Buckets are ordered by their last accepted request. Each idle
+            # bucket is visited once on expiry, regardless of its client's IP.
+            while _rate_limit_buckets:
+                oldest = next(iter(_rate_limit_buckets.values()))
+                if now - oldest[-1] < API_RATE_LIMIT_WINDOW_SECONDS:
+                    break
+                _rate_limit_buckets.popitem(last=False)
+            bucket = _rate_limit_buckets.setdefault(bucket_key, deque())
             while bucket and (now - bucket[0]) >= API_RATE_LIMIT_WINDOW_SECONDS:
                 bucket.popleft()
 
             if len(bucket) >= max_requests:
                 retry_after = max(1, ceil(API_RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])))
                 logger.warning(
-                    "API rate limited path=%s bucket=%s client_key=%s ip_source=%s limit=%s window_seconds=%s retry_after=%s",
+                    "API rate limited path=%s bucket=%s client_key=%s limit=%s window_seconds=%s retry_after=%s",
                     path, 'chat' if is_chat else 'default',
                     hashlib.sha256(client_ip.encode()).hexdigest()[:12],
-                    'x-forwarded-for' if request.headers.get('x-forwarded-for') else 'peer',
                     max_requests, API_RATE_LIMIT_WINDOW_SECONDS, retry_after,
                 )
                 return JSONResponse(
@@ -101,6 +98,7 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
                 )
 
             bucket.append(now)
+            _rate_limit_buckets.move_to_end(bucket_key)
 
         return None
 
@@ -120,7 +118,7 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
             request = Request(scope)
             if _requires_api_key(request):
                 provided_key = request.headers.get("x-api-key", "").strip()
-                if provided_key != API_ACCESS_KEY:
+                if not hmac.compare_digest(provided_key.encode(), API_ACCESS_KEY.encode()):
                     response = JSONResponse(status_code=401, content={"detail": "Invalid or missing API key."})
                     return await response(scope, receive, send)
             limited = await _check_rate_limit(request)
@@ -140,6 +138,8 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
 
             async def observe_send(message):
                 nonlocal response_started, completed
+                if message['type'] == 'http.response.start' and 'x-user-token' in request.headers:
+                    MutableHeaders(scope=message)['Cache-Control'] = 'private, no-store'
                 await send(message)
                 if message['type'] == 'http.response.start':
                     response_started = True

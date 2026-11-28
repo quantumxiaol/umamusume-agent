@@ -79,5 +79,3 @@ class SessionInfo(BaseModel):
     last_active_at: datetime
     message_count: int
     history_size: int
-    output_dir: Optional[str] = None
-    history_file: Optional[str] = None

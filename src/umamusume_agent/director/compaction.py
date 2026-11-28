@@ -1,7 +1,7 @@
 """Low-frequency shared scene memory; no per-actor duplicate summarization."""
 from __future__ import annotations
 
-import copy
+from dataclasses import replace
 import json
 import logging
 
@@ -58,7 +58,8 @@ class SceneCompactor:
         projected = []
         participants = {item.actor.actor_id: item.actor for item in session.participants}
         for name, original in (replacements or threads(session)).items():
-            thread = copy.deepcopy(original)
+            # Forecast builders append packets and replace their state snapshots.
+            thread = replace(original, messages=list(original.messages))
             if name == "director":
                 if stage_context is None:
                     self.director_builder.append_turn(thread, timeline=timeline)

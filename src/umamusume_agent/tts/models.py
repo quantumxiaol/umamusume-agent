@@ -21,6 +21,17 @@ TTSJobState = Literal[
 
 TERMINAL_TTS_JOB_STATES = {"ready", "failed", "cancelled"}
 
+TTS_MAX_CONTEXT_EVENTS = 64
+TTS_RETAIN_CONTEXT_EVENTS = 16
+
+
+def tts_context_start(count: int) -> int:
+    """Advance in blocks so successive translations can reuse the same prefix."""
+    if count <= TTS_MAX_CONTEXT_EVENTS:
+        return 0
+    block = TTS_MAX_CONTEXT_EVENTS - TTS_RETAIN_CONTEXT_EVENTS
+    return ((count - TTS_MAX_CONTEXT_EVENTS + block - 1) // block) * block
+
 
 class TTSContextEvent(BaseModel):
     """One public event used only as translation context."""

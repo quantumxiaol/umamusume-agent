@@ -5,6 +5,15 @@ from types import SimpleNamespace
 from umamusume_agent.config import config
 
 
+# Fixed public IDs and independent credentials for the offline clients.
+TOKEN_A = "11" * 32
+TOKEN_B = "22" * 32
+USER_A = "02d449a3-1fbb-867c-8f35-2e9968a79e3e"
+USER_B = "9f72ea0c-f495-86e3-866c-787f705186df"
+AUTH_A = {"X-User-Token": TOKEN_A}
+AUTH_B = {"X-User-Token": TOKEN_B}
+
+
 def test_settings(root: Path | None = None, **overrides):
     values = {name: getattr(config, name) for name in dir(config) if name.isupper()}
     values.update(

@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import * as inputLimits from '../src/services/inputLimits.js';
 import { createRateLimitTracker } from '../src/services/rateLimit.js';
+import { restoreLocalOwner } from '../src/services/browserIdentity.js';
 
 const records = [
   { role: 'user', content: '明天一起训练' },
@@ -18,13 +19,15 @@ async function setup(apiOverrides = {}, cacheOverrides = {}) {
   const saved = [];
   const imports = [];
   const cache = {
+    list: async () => [],
+    hasRevision: () => false,
     read: async () => ({ messages: [], savedAt: '' }),
     write: async (_user, _character, payload) => saved.push(JSON.parse(JSON.stringify(payload))),
     remove: async () => {},
     ...cacheOverrides,
   };
   const api = {
-    API_BASE_URL: 'http://test', fetchCharacters: async () => ({}), fetchCapabilities: async () => ({}),
+    API_BASE_URL: 'http://test', getBrowserUserUuid: async () => 'user', fetchCharacters: async () => ({}), fetchCapabilities: async () => ({}),
     loadCharacter: async () => ({}), chatOnce: async () => ({}), chatStream: async () => {},
     fetchHistory: async () => ({ messages: [] }), clearHistory: async () => ({}), fetchTtsJob: async () => ({}),
     fetchDialogueContext: async () => ({ context_checkpoint: checkpoint }),
@@ -41,6 +44,7 @@ async function setup(apiOverrides = {}, cacheOverrides = {}) {
     const exports = specifier === 'pinia' ? { defineStore: (_name, options) => options }
       : specifier.endsWith('inputLimits') ? inputLimits
       : specifier.endsWith('rateLimit') ? { rateLimits }
+      : specifier.endsWith('browserIdentity') ? { localHistoryUser: (owner) => owner, restoreLocalOwner }
       : specifier.endsWith('historyCache') ? { dialogueHistoryCache: cache } : api;
     return new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
@@ -77,6 +81,85 @@ test('HF empty history restores browser archive plus memory automatically', asyn
   assert.equal(imports[0][4], checkpoint);
   assert.equal(store.messages.length, 2);
   assert.equal(store.contextCheckpoint.summary, checkpoint.summary);
+});
+
+test('cached characters and their complete exports are available while HF is waking up', async () => {
+  let release, fetching;
+  const waiting = new Promise((resolve) => { fetching = resolve; });
+  const { store, saved } = await setup({
+    fetchCharacters: async () => { throw new Error('offline'); },
+    loadCharacter: () => new Promise((_resolve, reject) => { release = reject; fetching(); }),
+  }, { list: async () => ['米浴'], read: async () => ({ messages: records, context_checkpoint: checkpoint }) });
+  await store.initCharacters();
+  assert.deepEqual([...store.characters], ['米浴']);
+  const selection = store.selectCharacter('米浴');
+  await waiting;
+  assert.equal(JSON.parse(store.buildConversationJson()).messages.length, 2);
+  assert.equal(store.isSelecting, true);
+  release(Object.assign(new Error('HF 休眠'), { status: 503 }));
+  await selection;
+  assert.equal(store.contextCheckpoint.summary, checkpoint.summary);
+  assert.equal(store.historyReadOnly, true);
+  assert.equal(saved.length, 0);
+});
+
+test('a shorter server prefix uploads the local continuation, while different branches preserve the archive', async () => {
+  const local = { read: async () => ({ messages: records, context_checkpoint: checkpoint }) };
+  const newer = await setup({ fetchHistory: async () => ({ messages: records.slice(0, 1) }) }, local);
+  await newer.store.refreshHistory();
+  assert.equal(newer.imports[0][3], 'browser_recovery');
+  assert.equal(newer.store.historyReadOnly, false);
+  for (const prefix of [[], [{ role: 'user', content: '另一种剧情' }]]) {
+    const { store, saved } = await setup({ loadCharacter: async () => ({ session_id: 'new-session' }),
+      fetchHistory: async () => ({ messages: prefix }), importHistory: async () => {
+        throw Object.assign(new Error('另一页的更新'), { status: 409 });
+      } }, local);
+    await store.selectCharacter('米浴');
+    assert.equal(store.historyReadOnly, true);
+    assert.equal(await store.sendMessage('继续'), false);
+    assert.equal(store.messages[1].dialogue, '约好了');
+    assert.equal(store.contextCheckpoint.summary, checkpoint.summary);
+    assert.equal(saved.length, 0);
+  }
+});
+
+test('new server turns extend the cached prefix without replacing its original JSON or timestamp', async () => {
+  const timestamp = '2020-01-01T00:00:00.000Z';
+  const extended = [...records.map(({ model_content, ...rest }) => rest), { role: 'user', content: '出发吧' }];
+  const { store, imports } = await setup({ fetchHistory: async () => ({ messages: extended }) }, {
+    read: async () => ({ messages: records.map((r) => ({ ...r, timestamp })), context_checkpoint: checkpoint }),
+  });
+  await store.refreshHistory();
+  assert.equal(imports.length, 0);
+  assert.equal(store.historyReadOnly, false);
+  assert.equal(store.messages.length, 3);
+  assert.equal(store.messages[1].createdAt, timestamp);
+  assert.equal(store.messages[1].modelContent, records[1].model_content);
+});
+
+test('an old exported archive restores its own checkpoints on a different browser', async () => {
+  const old = { ...checkpoint, user_uuid: 'past-browser' };
+  for (const wrap of [(json) => json, (json) => '## JSON\n```json\n' + json + '\n```']) {
+    const { store, imports } = await setup();
+    const text = wrap(JSON.stringify({ user_uuid: old.user_uuid, messages: records,
+      context_checkpoint: old, context_checkpoints: [old] }));
+    assert.equal(await store.importConversationFile({ name: 'archive', text: async () => text }), true);
+    assert.equal(imports[0][4].user_uuid, store.userUuid);
+    assert.equal(imports[0][5][0].user_uuid, store.userUuid);
+    assert.equal(store.messages[1].modelContent, records[1].model_content);
+  }
+});
+
+test('an older backend still permits local viewing and export without importing anything', async () => {
+  const { store, imports, saved } = await setup({ loadCharacter: async () => {
+    throw Object.assign(new Error('旧后端'), { code: 'OWNER_PROTOCOL' });
+  } }, { read: async () => ({ messages: records, context_checkpoint: checkpoint }) });
+  await store.selectCharacter('米浴');
+  assert.equal(store.sessionId, '');
+  assert.equal(store.messages.length, 2);
+  assert.equal(JSON.parse(store.buildConversationJson()).context_checkpoint.summary, checkpoint.summary);
+  assert.equal(imports.length, 0);
+  assert.equal(saved.length, 0);
 });
 
 test('memory progress does not become dialogue and completion caches the checkpoint', async () => {

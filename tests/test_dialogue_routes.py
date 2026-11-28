@@ -10,7 +10,7 @@ import httpx
 from umamusume_agent.dialogue.protocol import to_compact_context_message
 from umamusume_agent.server.app import create_app
 from umamusume_agent.server.services import build_services
-from tests.server_support import test_settings
+from tests.server_support import AUTH_A, USER_A, test_settings
 
 
 class _FakeMessage:
@@ -100,7 +100,7 @@ class _FakeSession:
         self.token_ratio = 0.5
         self.context_builder = context_builder
         self.session_id = session_id
-        self.user_uuid = "00000000-0000-4000-8000-000000000001"
+        self.user_uuid = USER_A
         self.character = _FakeCharacter()
         self.created_at = datetime.now()
         self.last_active_at = self.created_at
@@ -155,7 +155,7 @@ class DialogueRouteCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         )
         self.app = create_app(services=self.services)
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver",
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver", headers=AUTH_A,
         )
         self.addAsyncCleanup(self.client.aclose)
 

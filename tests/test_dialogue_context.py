@@ -24,6 +24,17 @@ class _Character:
 
 
 class LegacyDialogueContextBuilderTests(unittest.TestCase):
+    def test_compacted_suffix_matches_full_render_at_every_cut(self):
+        roles = ["user", "user", "assistant", "assistant", "assistant", "user", "assistant", "user"] * 4
+        history = [{"role": role, "content": "角色对白：你好" if role == "assistant" else str(i)}
+                   for i, role in enumerate(roles)]
+        for interval in (0, 1, 3, 8):
+            builder = LegacyDialogueContextBuilder(settings=_Settings, hidden_reinjection_interval_messages=interval)
+            full = builder.build(character=_Character(), history=history).messages
+            for cut in range(len(history) + 1):
+                tail = builder.build(character=_Character(), history=history, history_start=cut).messages
+                self.assertEqual(tail, [full[0], *full[1 + cut:]], (interval, cut))
+
     def test_keeps_stable_system_prefix_and_reinjects_hidden_constraint(self):
         builder = LegacyDialogueContextBuilder(settings=_Settings)
         history = [

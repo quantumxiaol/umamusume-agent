@@ -8,10 +8,14 @@ import {
   watch,
 } from 'vue';
 import DirectorMode from '@/components/DirectorMode.vue';
+import { hasLocalDirectorHistory } from '@/stores/directorStore';
+import JobAudioButton from '@/components/JobAudioButton.vue';
 import MemoryCheckpoint from '@/components/MemoryCheckpoint.vue';
 import RateLimitNotice from '@/components/RateLimitNotice.vue';
 import { buildMemoryTimeline } from '@/services/memoryTimeline';
 import { fetchRecentLlmUsage } from '@/services/api';
+import { sceneHistoryCache } from '@/services/historyCache';
+import { localHistoryUser } from '@/services/browserIdentity';
 import { DIALOGUE_INPUT_MODES, useChatStore } from '@/stores/chatStore';
 import { MAX_INPUT_CHARS, characterCount, inputBatchError } from '@/services/inputLimits';
 
@@ -25,7 +29,6 @@ const isEditingLastUser = ref(false);
 const isComposingMessage = ref(false);
 const characterFilter = ref('');
 const promptOpen = ref(true);
-const audioRefs = ref({});
 const historyFileInput = ref(null);
 const appMode = ref('dialogue');
 const llmUsage = ref(null);
@@ -40,7 +43,6 @@ const userUuid = computed(() => chatStore.userUuid);
 const selectedCharacter = computed(() => chatStore.selectedCharacter);
 const systemPrompt = computed(() => chatStore.systemPrompt);
 const voicePreviewUrl = computed(() => chatStore.voicePreviewUrl);
-const outputDir = computed(() => chatStore.outputDir);
 const restoredHistoryMessages = computed(() => chatStore.restoredHistoryMessages);
 const messages = computed(() => chatStore.messages);
 const conversationRows = computed(() => buildMemoryTimeline(messages.value, chatStore.contextCheckpoints));
@@ -58,7 +60,16 @@ const streamMode = computed(() => chatStore.streamMode);
 const voiceEnabled = computed(() => chatStore.voiceEnabled);
 const dialogueEventsEnabled = computed(() => chatStore.dialogueEventsEnabled);
 const contextEventBatchEnabled = computed(() => chatStore.contextEventBatchEnabled);
-const directorEnabled = computed(() => Number(chatStore.capabilities?.director_mode || 0) >= 1);
+const hasIndexedScenes = ref(false);
+watch(userUuid, async (user) => {
+  const ids = user ? await sceneHistoryCache.list(user, localHistoryUser(user)) : [];
+  if (user === userUuid.value) hasIndexedScenes.value = ids.length > 0;
+}, { immediate: true });
+const directorEnabled = computed(() => Number(chatStore.capabilities?.director_mode || 0) >= 1
+  || hasLocalDirectorHistory(userUuid.value) || hasIndexedScenes.value);
+watch(directorEnabled, (enabled) => {
+  if (enabled && localStorage.getItem(APP_MODE_STORAGE_KEY) === 'director') appMode.value = 'director';
+}, { immediate: true });
 const directorMaxParticipants = computed(() => Number(
   chatStore.capabilities?.director_max_participants || 3,
 ));
@@ -79,10 +90,11 @@ const inputModeOptions = Object.entries(DIALOGUE_INPUT_MODES).map(([value, prese
 const activeInputPreset = computed(() => (
   DIALOGUE_INPUT_MODES[inputMode.value] || DIALOGUE_INPUT_MODES.dialogue
 ));
-const canExportConversation = computed(() => Boolean(selectedCharacter.value && messages.value.length && !isLoading.value));
+const canExportConversation = computed(() => Boolean(selectedCharacter.value && messages.value.length
+  && (!isLoading.value || chatStore.isSelecting)));
+const canWriteConversation = computed(() => Boolean(chatStore.sessionId && !chatStore.historyReadOnly && !isLoading.value));
 const cachedMessageCount = computed(() => chatStore.cachedMessageCount);
-const canImportBrowserCache = computed(() => Boolean(selectedCharacter.value && cachedMessageCount.value && !isLoading.value));
-const canImportFile = computed(() => Boolean(selectedCharacter.value && !isLoading.value));
+const canImportBrowserCache = computed(() => Boolean(chatStore.sessionId && !isLoading.value && cachedMessageCount.value));
 const lastUserMessage = computed(() => {
   for (let index = messages.value.length - 1; index >= 0; index -= 1) {
     if (messages.value[index]?.role === 'user') {
@@ -91,7 +103,7 @@ const lastUserMessage = computed(() => {
   }
   return null;
 });
-const canRegenerateLast = computed(() => Boolean(selectedCharacter.value && lastUserMessage.value && !isLoading.value));
+const canRegenerateLast = computed(() => Boolean(canWriteConversation.value && lastUserMessage.value));
 const messageParts = computed(() => {
   const map = {};
   messages.value.forEach((message) => {
@@ -120,7 +132,7 @@ const filteredCharacters = computed(() => {
 });
 
 const handleSelectCharacter = async (name) => {
-  if (!name || name === selectedCharacter.value) {
+  if (!name || (name === selectedCharacter.value && chatStore.sessionId)) {
     return;
   }
   isEditingLastUser.value = false;
@@ -210,7 +222,7 @@ const toggleVoice = () => {
 };
 
 const handleRefreshHistory = async () => {
-  await chatStore.refreshHistory();
+  await chatStore.selectCharacter(selectedCharacter.value);
 };
 
 const handleClearHistory = async () => {
@@ -296,7 +308,7 @@ const handleImportBrowserCache = async () => {
 };
 
 const handleImportFileClick = () => {
-  if (!canImportFile.value) {
+  if (!canWriteConversation.value) {
     return;
   }
   historyFileInput.value?.click();
@@ -313,13 +325,6 @@ const handleImportFileChange = async (event) => {
   }
   isEditingLastUser.value = false;
   await chatStore.importConversationFile(file);
-};
-
-const playAudio = (messageId) => {
-  const audio = audioRefs.value[messageId];
-  if (audio) {
-    audio.play();
-  }
 };
 
 const voiceStatusText = (message) => {
@@ -537,10 +542,6 @@ const refreshLlmUsage = async () => {
 onMounted(async () => {
   await chatStore.initCharacters();
   await refreshLlmUsage();
-  const savedMode = localStorage.getItem(APP_MODE_STORAGE_KEY);
-  if (savedMode === 'director' && directorEnabled.value) {
-    appMode.value = 'director';
-  }
 });
 </script>
 
@@ -630,7 +631,6 @@ onMounted(async () => {
           TTS {{ voiceEnabled ? '开启' : '关闭' }}
         </button>
         <div v-else class="status-pill">文本模式</div>
-        <div class="status-pill" v-if="outputDir">{{ outputDir.split('/').slice(-1)[0] }}</div>
       </div>
     </header>
 
@@ -653,6 +653,7 @@ onMounted(async () => {
               v-for="name in filteredCharacters"
               :key="name"
               :class="['character-item', { active: name === selectedCharacter }]"
+              :disabled="isLoading && !chatStore.isSelecting"
               @click="handleSelectCharacter(name)"
             >
               <span class="character-name">{{ name }}</span>
@@ -689,7 +690,16 @@ onMounted(async () => {
         <section class="chat-header">
           <div>
             <h2>{{ selectedCharacter || '未选择角色' }}</h2>
-            <p class="meta">历史按当前浏览器与后端临时保存，服务重启后可能丢失。</p>
+            <p class="meta">对话保存在当前浏览器。清除站点数据或更换设备前，可以导出备份。</p>
+            <details v-if="userUuid" class="meta">
+              <summary>存档身份与旧记录</summary>
+              <p>当前公开 UUID <code>{{ userUuid }}</code></p>
+              <p v-if="chatStore.legacyBrowserUuid">旧版 UUID <code>{{ chatStore.legacyBrowserUuid }}</code></p>
+              <button v-if="selectedCharacter && chatStore.legacyBrowserUuid" class="tool-button"
+                @click="chatStore.downloadLegacyConversation('browser')">下载本机旧对话</button>
+              <button v-if="selectedCharacter && chatStore.hasRestoredArchive" class="tool-button"
+                @click="chatStore.downloadLegacyConversation('server')">下载后台恢复的旧对话</button>
+            </details>
             <p v-if="selectedCharacter" class="meta">已恢复历史 {{ restoredHistoryMessages }} 条，当前显示 {{ messages.length }} 条。</p>
           </div>
           <div class="toggle-group">
@@ -708,7 +718,7 @@ onMounted(async () => {
             <button class="tool-button" :disabled="!canImportBrowserCache" @click="handleImportBrowserCache">
               导入缓存<span v-if="cachedMessageCount"> {{ cachedMessageCount }}</span>
             </button>
-            <button class="tool-button" :disabled="!canImportFile" @click="handleImportFileClick">导入文件</button>
+            <button class="tool-button" :disabled="!canWriteConversation" @click="handleImportFileClick">导入文件</button>
             <input
               ref="historyFileInput"
               class="file-input"
@@ -719,7 +729,7 @@ onMounted(async () => {
             <button class="tool-button" :disabled="!canRegenerateLast" @click="handleRegenerateLast">重生成上一轮</button>
             <button class="tool-button" :disabled="!canRegenerateLast" @click="handleEditLastUser">编辑上一句</button>
             <button class="tool-button" :disabled="!selectedCharacter || isLoading" @click="handleRefreshHistory">查看历史</button>
-            <button class="tool-button danger" :disabled="!selectedCharacter || isLoading" @click="handleClearHistory">清空本角色历史</button>
+            <button class="tool-button danger" :disabled="!canWriteConversation" @click="handleClearHistory">清空本角色历史</button>
           </div>
         </section>
 
@@ -774,26 +784,19 @@ onMounted(async () => {
                 v-if="ttsEnabled && message.role === 'assistant' && message.voice?.job_id"
                 class="message-audio"
               >
-                <button
+                <JobAudioButton
                   v-if="message.voice.status === 'ready'"
+                  :key="message.voice.job_id"
+                  :job-id="message.voice.job_id"
                   class="audio-button"
-                  :disabled="!message.voice.audio_url"
-                  @click="playAudio(message.id)"
-                >
-                  ▶ 播放日语配音
-                </button>
+                  @error="chatStore.error = $event"
+                />
                 <span
                   class="audio-status"
                   v-if="message.voice.status !== 'ready'"
                 >
                   {{ voiceStatusText(message) }}
                 </span>
-                <audio
-                  v-if="message.voice.status === 'ready' && message.voice.audio_url"
-                  :ref="(el) => (audioRefs[message.id] = el)"
-                  :src="message.voice.audio_url"
-                  preload="none"
-                ></audio>
               </div>
             </div>
           </template>
@@ -806,7 +809,7 @@ onMounted(async () => {
               :key="option.value"
               type="button"
               :class="['input-mode-button', { active: inputMode === option.value }]"
-              :disabled="!selectedCharacter || isLoading"
+              :disabled="!canWriteConversation"
               @click="handleInputMode(option.value)"
             >
               {{ option.label }}
@@ -844,20 +847,20 @@ onMounted(async () => {
               @keydown="handleKeydown"
               @compositionstart="handleCompositionStart"
               @compositionend="handleCompositionEnd"
-              :disabled="!selectedCharacter || isLoading"
+              :disabled="!canWriteConversation"
             ></textarea>
             <div class="input-actions">
               <button
                 v-if="contextEventBatchEnabled"
                 class="queue-button"
-                :disabled="!selectedCharacter || isLoading || isEditingLastUser || !messageInput.trim() || Boolean(inputSizeError)"
+                :disabled="!canWriteConversation || isEditingLastUser || !messageInput.trim() || Boolean(inputSizeError)"
                 @click="handleQueueMessage"
               >
                 加入
               </button>
               <button
                 class="send-button"
-                :disabled="!selectedCharacter || isLoading || (!messageInput.trim() && !queuedEvents.length) || Boolean(inputSizeError)"
+                :disabled="!canWriteConversation || (!messageInput.trim() && !queuedEvents.length) || Boolean(inputSizeError)"
                 @click="handleSend"
               >
                 发送

@@ -1,10 +1,12 @@
 // frontend/src/stores/chatStore.js
 import { defineStore } from 'pinia';
 import { dialogueHistoryCache } from '@/services/historyCache';
+import { localHistoryUser, restoreLocalOwner } from '@/services/browserIdentity';
 import { rateLimits } from '@/services/rateLimit';
 import { inputBatchError, assertHistorySize, assertHistoryFileSize } from '@/services/inputLimits';
 import {
   API_BASE_URL,
+  getBrowserUserUuid,
   fetchCharacters,
   fetchCapabilities,
   loadCharacter,
@@ -17,7 +19,6 @@ import {
   fetchTtsJob,
 } from '@/services/api';
 
-const USER_UUID_STORAGE_KEY = 'umamusume_user_uuid';
 const HISTORY_SCHEMA_VERSION = 2;
 const EVENT_SCHEMA_VERSION = 1;
 const TTS_ENABLED = import.meta.env.VITE_ENABLE_TTS === 'true';
@@ -148,18 +149,6 @@ const queuedEventToRequest = (event) => ({
     target_actor_ids: [...event.target_actor_ids],
   } : {}),
 });
-
-const getOrCreateUserUuid = () => {
-  const cached = localStorage.getItem(USER_UUID_STORAGE_KEY);
-  if (cached) {
-    return cached;
-  }
-  const generated = (typeof crypto !== 'undefined' && crypto.randomUUID)
-    ? crypto.randomUUID()
-    : `fallback-${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
-  localStorage.setItem(USER_UUID_STORAGE_KEY, generated);
-  return generated;
-};
 
 const createMessage = (role, content, extra = {}) => ({
   id: extra.id || `${role}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
@@ -473,6 +462,17 @@ const normalizeConversationRecords = (records) => {
   return records.map(normalizeConversationRecord).filter(Boolean);
 };
 
+// Old archives may predate actor, target and utterance IDs. Compare the shared
+// roleplay content, independently of playback state and browser timestamps.
+const sameHistoryMessage = (a, b) => (
+  a.role === b.role && a.content === b.content && a.action === b.action
+  && (!a.event_type || !b.event_type || a.event_type === b.event_type)
+  && (!a.actor || !b.actor || a.actor.actor_id === b.actor.actor_id)
+  && (!a.utteranceId || !b.utteranceId || a.utteranceId === b.utteranceId)
+  && (!a.target_actor_ids?.length || !b.target_actor_ids?.length
+    || JSON.stringify(a.target_actor_ids) === JSON.stringify(b.target_actor_ids))
+);
+
 const messageToRecord = (message) => ({
   role: message.role === 'assistant' ? 'assistant' : 'user',
   content: message.content || '',
@@ -504,10 +504,10 @@ const messageToRecord = (message) => ({
   } : {}),
 });
 
-const readHistoryCache = async (userUuid, characterName) => {
+const readHistoryCache = async (userUuid, characterName, options) => {
   if (!userUuid || !characterName) return { savedAt: '', messages: [] };
   try {
-    const payload = await dialogueHistoryCache.read(userUuid, characterName);
+    const payload = restoreLocalOwner(await dialogueHistoryCache.read(userUuid, characterName, localHistoryUser(userUuid), options), userUuid);
     return { ...payload, messages: normalizeConversationRecords(payload.messages || []) };
   } catch (_err) {
     return { savedAt: '', messages: [], warning: '无法读取浏览器缓存，请导出历史备份。' };
@@ -557,6 +557,7 @@ const parseJsonConversationPayload = (payload) => {
     return [];
   }
   const records = normalizeConversationRecords(Array.isArray(payload) ? payload : payload.messages);
+  records.archiveOwner = payload.user_uuid;
   records.contextCheckpoint = payload.context_checkpoint || null;
   records.contextCheckpoints = payload.context_checkpoints || null;
   return records;
@@ -611,14 +612,18 @@ export const useChatStore = defineStore('chat', {
     contextEventBatchEnabled: false,
     inputMode: 'dialogue',
     userUuid: '',
+    legacyBrowserUuid: '',
+    hasRestoredArchive: false,
     selectedCharacter: '',
     characterId: '',
     sessionId: '',
     systemPrompt: '',
     voicePreviewUrl: '',
-    outputDir: '',
     restoredHistoryMessages: 0,
     historyCharacters: [],
+    historyReadOnly: false,
+    selectionVersion: 0,
+    isSelecting: false,
     messages: [],
     queuedEvents: [],
     isLoading: false,
@@ -639,14 +644,23 @@ export const useChatStore = defineStore('chat', {
 
   actions: {
     async initCharacters() {
-      this.userUuid = getOrCreateUserUuid();
+      try {
+        this.userUuid = await getBrowserUserUuid();
+        const legacy = localHistoryUser(this.userUuid);
+        this.legacyBrowserUuid = legacy === this.userUuid ? '' : legacy;
+      } catch (error) {
+        this.error = error.message;
+        return;
+      }
+      const localCharacters = await dialogueHistoryCache.list(this.userUuid, localHistoryUser(this.userUuid));
+      this.characters = localCharacters;
       const [charactersResult, capabilitiesResult] = await Promise.allSettled([
         fetchCharacters(),
         fetchCapabilities(),
       ]);
 
       if (charactersResult.status === 'fulfilled') {
-        this.characters = charactersResult.value.characters || [];
+        this.characters = [...new Set([...(charactersResult.value.characters || []), ...localCharacters])];
       } else {
         this.error = charactersResult.reason?.message || '获取角色失败。';
       }
@@ -657,49 +671,73 @@ export const useChatStore = defineStore('chat', {
         this.dialogueEventsEnabled = Number(capabilities.dialogue_events || 0) >= EVENT_SCHEMA_VERSION;
         this.contextEventBatchEnabled = Number(capabilities.context_event_batch || 0) >= 1;
       } else {
-        // 前后端可独立部署：旧后端没有能力接口时，前端自动退回旧对话协议。
+        // Local backups remain readable while the backend protocol is unavailable.
         this.capabilities = {};
         this.dialogueEventsEnabled = false;
         this.contextEventBatchEnabled = false;
       }
     },
 
-    async selectCharacter(name, forceRebuild = false) {
+    async selectCharacter(name, forceRebuild = false, { recoverCache = true } = {}) {
       if (!name) {
         return;
       }
+      const version = ++this.selectionVersion;
       this.isLoading = true;
+      this.isSelecting = true;
       this.error = null;
+      this.selectedCharacter = name;
+      this.sessionId = '';
+      this.characterId = '';
+      this.systemPrompt = '';
+      this.voicePreviewUrl = '';
+      this.queuedEvents = [];
+      this.messages = [];
+      this.contextCheckpoint = null;
+      this.contextCheckpoints = [];
+      this.restoredHistoryMessages = 0;
+      this.cachedMessageCount = 0;
+      this.cachedSavedAt = '';
+      this.hasRestoredArchive = false;
+      this.historyReadOnly = true;
+      this.cacheWarning = '';
+      this.exportNotice = '';
+      this.compactionStatus = '';
+      this._clearVoicePollers();
       try {
-        const userUuid = this.userUuid || getOrCreateUserUuid();
+        const userUuid = this.userUuid || await getBrowserUserUuid();
+        const cached = await readHistoryCache(userUuid, name);
+        if (version !== this.selectionVersion) return;
+        this.userUuid = userUuid;
+        if (recoverCache) this._showCachedHistory(cached);
         const data = await loadCharacter(name, forceRebuild, userUuid);
-        if (data.error) {
-          this.error = data.error;
-          return;
-        }
+        if (version !== this.selectionVersion) return;
+        if (data.error) throw new Error(data.error);
         this.userUuid = data.user_uuid || userUuid;
-        localStorage.setItem(USER_UUID_STORAGE_KEY, this.userUuid);
-        this.selectedCharacter = name;
         this.characterId = data.character_id || '';
         this.sessionId = data.session_id || '';
         this.systemPrompt = data.system_prompt || '';
-        this._applyMemorySnapshot(data);
-        this.compactionStatus = '';
-        this.cacheWarning = '';
-        this.messages = [];
         this.voicePreviewUrl = TTS_ENABLED ? resolveAudioUrl(data.voice_preview_url || '') : '';
-        this.outputDir = data.output_dir || '';
-        this.restoredHistoryMessages = Number(data.restored_history_messages || 0);
-        this.exportNotice = '';
-        this.queuedEvents = [];
-        await this._refreshCacheInfo(name);
-        this._clearVoicePollers();
-        await this.refreshHistory(name);
+        await this.refreshHistory(name, { recoverCache, cached, sessionData: data });
       } catch (err) {
+        if (version !== this.selectionVersion) return;
         this.error = err.message || '加载角色失败。';
+        if (this.messages.length) this.cacheWarning = '已打开本机存档，可查看和导出。连接恢复后点「查看历史」继续。';
       } finally {
-        this.isLoading = false;
+        if (version === this.selectionVersion) {
+          this.isLoading = false;
+          this.isSelecting = false;
+        }
       }
+    },
+
+    _showCachedHistory(cached) {
+      this.messages = this._toHistoryMessages(cached.messages);
+      this._applyMemorySnapshot(cached);
+      this.restoredHistoryMessages = this.messages.length;
+      this.cachedMessageCount = this.messages.length;
+      this.cachedSavedAt = cached.savedAt || '';
+      this.cacheWarning = cached.warning || '';
     },
 
     setStreamMode(value) {
@@ -725,7 +763,7 @@ export const useChatStore = defineStore('chat', {
         this.error = '请输入要加入的内容。';
         return false;
       }
-      if (!this.sessionId) {
+      if (!this.sessionId || this.historyReadOnly) {
         this.error = '请先加载角色。';
         return false;
       }
@@ -749,7 +787,7 @@ export const useChatStore = defineStore('chat', {
 
     async _refreshCacheInfo(characterName = this.selectedCharacter) {
       try {
-        const cache = await readHistoryCache(this.userUuid, characterName);
+        const cache = await readHistoryCache(this.userUuid, characterName, { trackWrites: false });
         if (characterName !== this.selectedCharacter) return;
         this.cachedMessageCount = cache.messages.length;
         this.cachedSavedAt = cache.savedAt;
@@ -773,30 +811,41 @@ export const useChatStore = defineStore('chat', {
       this._rememberCheckpoint(data.context_checkpoint);
     },
 
-    async _cacheCurrentConversation() {
+    async _cacheCurrentConversation(acceptedMessages = this.messages) {
       const user = this.userUuid;
       const character = this.selectedCharacter;
-      if (!user || !character || !this.messages.length) return;
+      if (!user || !character || !acceptedMessages.length) return;
       try {
+        const savedAt = new Date().toISOString();
+        const messages = normalizeConversationRecords(acceptedMessages.map(messageToRecord));
         await dialogueHistoryCache.write(user, character, {
           version: HISTORY_SCHEMA_VERSION,
-          userUuid: user, characterName: character, savedAt: new Date().toISOString(),
-          messages: normalizeConversationRecords(this.messages.map(messageToRecord)),
+          userUuid: user, characterName: character, savedAt, messages,
           context_checkpoint: this.contextCheckpoint,
           context_checkpoints: this.contextCheckpoints,
         });
         if (character === this.selectedCharacter) {
           this.cacheWarning = '';
-          await this._refreshCacheInfo(character);
+          this.cachedMessageCount = messages.length;
+          this.cachedSavedAt = savedAt;
         }
-      } catch (_err) {
+      } catch (err) {
+        if (character !== this.selectedCharacter || user !== this.userUuid) return;
+        if (err.code === 'LOCAL_HISTORY_CHANGED') {
+          this.historyReadOnly = true;
+          this._clearVoicePollers();
+          this.cacheWarning = '另一标签页已更新本机存档。可以先导出当前画面，再点「查看历史」打开最新进度。';
+          return;
+        }
         this.cacheWarning = '浏览器缓存未保存（可能空间不足或被禁用）。HF 重启可能丢失历史，请立即导出备份。';
       }
     },
 
     async _removeCurrentConversationCache() {
       try {
-        await dialogueHistoryCache.remove(this.userUuid, this.selectedCharacter);
+        for (const user of new Set([this.userUuid, localHistoryUser(this.userUuid)])) {
+          await dialogueHistoryCache.remove(user, this.selectedCharacter);
+        }
         await this._refreshCacheInfo();
       } catch (_err) {
         this.cacheWarning = '浏览器缓存清除失败，请检查浏览器存储权限。';
@@ -987,29 +1036,68 @@ export const useChatStore = defineStore('chat', {
       }).filter(Boolean);
     },
 
-    async refreshHistory(characterName = this.selectedCharacter, { recoverCache = true } = {}) {
-      if (!this.userUuid || !characterName) {
-        return;
-      }
+    async refreshHistory(characterName = this.selectedCharacter, { recoverCache = true, cached, sessionData } = {}) {
+      if (!this.userUuid || !characterName) return;
+      const sessionId = this.sessionId;
+      const current = () => sessionId === this.sessionId && characterName === this.selectedCharacter;
       try {
-        const cached = await readHistoryCache(this.userUuid, characterName);
-        if (cached.warning) this.cacheWarning = cached.warning;
-        const cachedVoiceByUtterance = new Map(
-          cached.messages
-            .filter((message) => message.utteranceId && message.voice?.job_id)
-            .map((message) => [message.utteranceId, message.voice]),
-        );
+        if (!cached) {
+          cached = await readHistoryCache(this.userUuid, characterName);
+          if (!current()) return;
+          if (recoverCache) this._showCachedHistory(cached);
+        }
         const data = await fetchHistory(this.userUuid, characterName, 0);
+        if (!current()) return;
+        this.hasRestoredArchive = Boolean(data.has_restored_archive);
         this.historyCharacters = Array.isArray(data.characters) ? data.characters : [];
-        if (recoverCache && !(data.messages || []).length && cached.messages.length) {
-          await this.importConversationMessages(cached.messages, 'browser_recovery', cached.context_checkpoint, cached.context_checkpoints);
+        const remote = normalizeConversationRecords(data.messages);
+        const local = recoverCache ? cached.messages : [];
+        const shared = Math.min(remote.length, local.length);
+        for (let i = 0; i < shared; i += 1) {
+          if (!sameHistoryMessage(local[i], remote[i])) {
+            this.historyReadOnly = true;
+            this.cacheWarning = '本机和服务器有不同的对话，已打开本机版本。要按本机进度续聊，请点「导入缓存」。';
+            return;
+          }
+        }
+        if (local.length > remote.length) {
+          this.historyReadOnly = true;
+          await this.importConversationMessages(local, 'browser_recovery', cached.context_checkpoint, cached.context_checkpoints);
           return;
         }
-        await this._syncContextCheckpoint();
-        this.messages = this._toHistoryMessages(
-          data.messages || [],
-          cachedVoiceByUtterance,
-        );
+        // Keep the browser's timestamps, audio references and original model
+        // bytes. Use the server to fill fields absent from an older archive.
+        let updated = remote.length !== local.length;
+        const records = remote.map((item, index) => {
+          const saved = local[index];
+          if (!saved) return item;
+          updated ||= Boolean((!saved.modelContent && item.modelContent) || (!saved.actor && item.actor)
+            || (!saved.event_type && item.event_type) || (!saved.utteranceId && item.utteranceId)
+            || (!saved.voice && item.voice) || (!saved.target_actor_ids?.length && item.target_actor_ids?.length));
+          return { ...item, ...saved, actor: saved.actor || item.actor, event_type: saved.event_type || item.event_type,
+            event_schema_version: saved.event_schema_version || item.event_schema_version,
+            target_actor_ids: saved.target_actor_ids?.length ? saved.target_actor_ids : item.target_actor_ids,
+            modelContent: saved.modelContent || item.modelContent,
+            utteranceId: saved.utteranceId || item.utteranceId, voice: saved.voice || item.voice };
+        });
+        if (sessionData) this._applyMemorySnapshot(sessionData);
+        else await this._syncContextCheckpoint();
+        if (!current()) return;
+        const remoteAudits = new Set(this.contextCheckpoints.map((cp) => cp.checkpoint_id));
+        const missingAudits = (cached.context_checkpoints || []).filter((cp) => !remoteAudits.has(cp.checkpoint_id));
+        const newerMemory = cached.context_checkpoint
+          && (!this.contextCheckpoint || cached.context_checkpoint.revision > this.contextCheckpoint.revision);
+        if (local.length && (newerMemory || missingAudits.length)) {
+          const active = newerMemory ? cached.context_checkpoint : this.contextCheckpoint;
+          const audits = [...this.contextCheckpoints, ...missingAudits];
+          this.historyReadOnly = true;
+          this._applyMemorySnapshot(cached);
+          await this.importConversationMessages(records, 'browser_recovery', active, audits);
+          return;
+        }
+        this.messages = this._toHistoryMessages(records);
+        this.restoredHistoryMessages = this.messages.length;
+        this.historyReadOnly = false;
         this.messages.forEach((message) => {
           if (
             message.voice?.job_id
@@ -1021,14 +1109,16 @@ export const useChatStore = defineStore('chat', {
             this._startVoicePolling(message);
           }
         });
-        if (this.messages.length) {
-          this._cacheCurrentConversation();
-        } else {
-          this._refreshCacheInfo(characterName);
+        if (this.messages.length && (updated || !dialogueHistoryCache.hasRevision(this.userUuid, characterName)
+          || JSON.stringify(this.contextCheckpoint) !== JSON.stringify(cached.context_checkpoint || null)
+          || JSON.stringify(this.contextCheckpoints) !== JSON.stringify(cached.context_checkpoints || []))) {
+          await this._cacheCurrentConversation();
         }
       } catch (err) {
+        if (!current()) return;
+        this.historyReadOnly = true;
         this.error = err.message || '读取历史失败。';
-        this._refreshCacheInfo(characterName);
+        if (this.messages.length) this.cacheWarning = '已打开本机存档，可查看和导出。连接恢复后点「查看历史」继续。';
       }
     },
 
@@ -1091,7 +1181,7 @@ export const useChatStore = defineStore('chat', {
     },
 
     async regenerateFromLastUser(editedText = '', requestedInputMode = '') {
-      if (this.isLoading) {
+      if (this.isLoading || this.historyReadOnly) {
         return false;
       }
       const userIndex = this._lastUserMessageIndex();
@@ -1134,7 +1224,7 @@ export const useChatStore = defineStore('chat', {
     },
 
     async sendMessage(text, requestedInputMode = this.inputMode) {
-      if (this.isLoading) return false;
+      if (this.isLoading || this.historyReadOnly) return false;
       this.isLoading = true;
       try {
         return await this._sendMessage(text, requestedInputMode);
@@ -1217,7 +1307,7 @@ export const useChatStore = defineStore('chat', {
                   ? `${label}${data.chunks ? `（${data.chunk}/${data.chunks}）` : ''}，请稍候…` : '';
                 if (data.phase === 'compacted') {
                   this._rememberCheckpoint(data.checkpoint);
-                  this._cacheCurrentConversation();
+                  this._cacheCurrentConversation(messagesBefore);
                 }
                 return;
               }
@@ -1269,7 +1359,6 @@ export const useChatStore = defineStore('chat', {
                 this.compactionStatus = '';
                 target.renderMode = 'structured';
                 target.status = 'ready';
-                this._cacheCurrentConversation();
               } else if (type === 'error') {
                 this.compactionStatus = '';
                 this.error = data || '流式对话发生错误。';
@@ -1333,7 +1422,6 @@ export const useChatStore = defineStore('chat', {
             ) {
               this._startVoicePolling(assistantMessage);
             }
-            this._cacheCurrentConversation();
           }
         } catch (err) {
           this.error = err.message || '对话失败。';
@@ -1373,12 +1461,23 @@ export const useChatStore = defineStore('chat', {
       }
       let backendSynced = false;
       let memory = { context_checkpoint: checkpoint, context_checkpoints: checkpoints };
+      const sessionId = this.sessionId;
       try {
-        const result = await importHistory(this.sessionId, normalizedRecords, true, source, checkpoint, checkpoints);
+        const result = await importHistory(sessionId, normalizedRecords, true, source, checkpoint, checkpoints);
+        if (sessionId !== this.sessionId) return false;
         memory = result;
         backendSynced = true;
       } catch (err) {
-        if (err.code === 'INPUT_LIMIT' || [400, 413, 422, 429].includes(err.status)) {
+        if (sessionId !== this.sessionId) return false;
+        if (source === 'browser_recovery') {
+          this.historyReadOnly = true;
+          this.error = err.message;
+          this.cacheWarning = err.status === 409
+            ? '服务器记录已更改，已保留本机对话。重新查看历史，或确认「导入缓存」以本机进度续聊。'
+            : '本机存档可查看和导出。连接恢复后点「查看历史」重试。';
+          return false;
+        }
+        if (err.code === 'INPUT_LIMIT' || [400, 401, 403, 409, 413, 422, 429].includes(err.status)) {
           this.error = `历史未导入，当前历史和缓存已保留：${err.message}`;
           return false;
         }
@@ -1386,6 +1485,7 @@ export const useChatStore = defineStore('chat', {
       }
 
       this.queuedEvents = [];
+      this.historyReadOnly = !backendSynced;
       this._applyMemorySnapshot(memory);
 
       this.messages = normalizedRecords.map((record, index) => createMessage(record.role, record.content, {
@@ -1407,7 +1507,7 @@ export const useChatStore = defineStore('chat', {
         status: 'ready',
       }));
       this.restoredHistoryMessages = this.messages.length;
-      this._cacheCurrentConversation();
+      await this._cacheCurrentConversation();
       if (backendSynced) {
         this.exportNotice = `已导入 ${this.messages.length} 条历史，并同步到当前会话上下文。`;
       }
@@ -1415,32 +1515,62 @@ export const useChatStore = defineStore('chat', {
     },
 
     async importFromBrowserCache() {
+      if (this.isLoading) return false;
+      this.isLoading = true;
       this.error = null;
       this.exportNotice = '';
-      const cache = await readHistoryCache(this.userUuid, this.selectedCharacter);
-      if (!cache.messages.length) {
-        this.exportNotice = '当前角色没有可导入的浏览器缓存。';
-        this._refreshCacheInfo();
-        return false;
+      try {
+        const cache = await readHistoryCache(this.userUuid, this.selectedCharacter);
+        if (!cache.messages.length) {
+          this.exportNotice = '当前角色没有可导入的浏览器缓存。';
+          return false;
+        }
+        return await this.importConversationMessages(cache.messages, 'browser_cache', cache.context_checkpoint, cache.context_checkpoints);
+      } finally {
+        this.isLoading = false;
       }
-      return this.importConversationMessages(cache.messages, 'browser_cache', cache.context_checkpoint, cache.context_checkpoints);
     },
 
     async importConversationFile(file) {
       this.error = null;
       this.exportNotice = '';
-      if (!file) {
+      if (!file || this.isLoading) {
         return false;
       }
 
+      this.isLoading = true;
       try {
         assertHistoryFileSize(file);
         const text = await file.text();
         const records = parseImportedConversationText(text);
-        return await this.importConversationMessages(records, `file:${file.name || 'history'}`, records.contextCheckpoint, records.contextCheckpoints);
+        const memory = restoreLocalOwner({ context_checkpoint: records.contextCheckpoint,
+          context_checkpoints: records.contextCheckpoints }, this.userUuid, records.archiveOwner);
+        return await this.importConversationMessages(records, `file:${file.name || 'history'}`, memory.context_checkpoint, memory.context_checkpoints);
       } catch (err) {
         this.error = err.message || '导入历史文件失败。';
         return false;
+      } finally {
+        this.isLoading = false;
+      }
+    },
+
+    async downloadLegacyConversation(source) {
+      const character = this.selectedCharacter;
+      if (!character || (source === 'browser' && !this.legacyBrowserUuid)) return;
+      try {
+        const archive = source === 'browser'
+          ? await dialogueHistoryCache.read(this.userUuid, character, this.legacyBrowserUuid, { originalOnly: true })
+          : await fetchHistory(this.userUuid, character, 0, true);
+        if (!archive.messages?.length) {
+          this.exportNotice = '这份旧存档里没有该角色的对话。';
+          return;
+        }
+        const payload = { ...archive, app: 'umamusume-agent', character,
+          user_uuid: archive.user_uuid || archive.userUuid || this.legacyBrowserUuid || this.userUuid };
+        downloadTextFile(`${sanitizeFilenamePart(character)}-旧存档.json`, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
+        this.exportNotice = '已导出升级前的对话。';
+      } catch (error) {
+        this.error = error.message || '读取旧存档失败。';
       }
     },
 

@@ -49,18 +49,8 @@ class VoiceService:
         return output_dir
 
     @staticmethod
-    def build_audio_url(path: Path) -> str:
-        return f"/audio?path={quote(str(path))}"
-
-    def is_allowed_audio_path(self, path: Path) -> bool:
-        try:
-            resolved = path.resolve()
-            return (
-                resolved.is_relative_to(self.outputs_dir)
-                or resolved.is_relative_to(self.characters_dir)
-            )
-        except Exception:
-            return False
+    def preview_url(character: Any) -> str:
+        return f"/audio?character={quote(character.name_zh, safe='')}"
 
     def reserve_output(self, session: Any) -> Dict[str, Any]:
         session.voice_index += 1
@@ -68,7 +58,6 @@ class VoiceService:
         target_path = session.output_dir / output_name
         return {
             "audio_path": str(target_path),
-            "audio_url": self.build_audio_url(target_path),
             "index": session.voice_index,
             "output_dir": str(session.output_dir),
             "output_name": output_name,
@@ -235,12 +224,9 @@ class VoiceService:
         snapshot = await self.client.get_job(job_id, user_uuid)
         if snapshot.get("state") != "ready":
             raise FileNotFoundError("TTS audio is not ready")
-        path = Path(str(snapshot.get("audio_path") or ""))
-        if (
-            not path.is_file()
-            or not self.is_allowed_audio_path(path)
-            or not path.resolve().is_relative_to(self.outputs_dir)
-        ):
+        path = Path(str(snapshot.get("audio_path") or "")).resolve()
+        job_dir = self.outputs_dir.resolve() / "tts_jobs" / user_uuid
+        if path.parent != job_dir or path.stem != job_id or not path.is_file():
             raise FileNotFoundError("TTS audio is unavailable")
         return path
 
@@ -295,7 +281,6 @@ class VoiceService:
 
             voice_info = {
                 "audio_path": str(target_path),
-                "audio_url": self.build_audio_url(target_path),
                 "prompt_audio_path": result.get("prompt_audio_path"),
                 "sample_rate": result.get("sample_rate"),
                 "index": voice_plan["index"],

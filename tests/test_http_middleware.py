@@ -2,6 +2,7 @@
 import asyncio
 import json
 import unittest
+from collections import OrderedDict
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -13,7 +14,7 @@ def http_scope(path, method='POST'):
     return {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.3'},
             'http_version': '1.1', 'method': method, 'scheme': 'http',
             'path': path, 'raw_path': path.encode(), 'query_string': b'', 'root_path': '',
-            'headers': [(b'origin', b'https://username.github.io'), (b'content-type', b'application/json')],
+            'headers': [(b'x-user-token', fixtures.AUTH_A['X-User-Token'].encode()), (b'origin', b'https://username.github.io'), (b'content-type', b'application/json')],
             'client': ('127.0.0.1', 1234), 'server': ('testserver', 80)}
 
 
@@ -25,6 +26,22 @@ class HttpMiddlewareTests(unittest.IsolatedAsyncioTestCase):
     def assert_cors(self, response):
         self.assertEqual(response.headers.get('access-control-allow-origin'), '*')
         self.assertIn('Retry-After', response.headers.get('access-control-expose-headers', ''))
+
+    async def test_limits_use_asgi_peer_and_reclaim_idle_buckets(self):
+        buckets = OrderedDict()
+        with patch('umamusume_agent.server.middleware.OrderedDict', return_value=buckets):
+            app, _, first = self.make_app(API_RATE_LIMIT_ENABLED=True, API_RATE_LIMIT_MAX_REQUESTS=1)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('192.0.2.20', 80)),
+                                     base_url='http://test') as second:
+            with patch('umamusume_agent.server.middleware.monotonic', return_value=100) as clock:
+                self.assertEqual((await first.get('/characters', headers={'X-Forwarded-For': '192.0.2.1'})).status_code, 200)
+                self.assertEqual((await first.get('/characters', headers={'X-Forwarded-For': '192.0.2.2'})).status_code, 429)
+                clock.return_value = 159
+                self.assertEqual((await second.get('/characters')).status_code, 200)
+                self.assertEqual(len(buckets), 2)
+                clock.return_value = 161
+                self.assertEqual((await second.get('/characters')).status_code, 429)
+                self.assertEqual(list(buckets), ['192.0.2.20:default'])
 
     async def test_cross_origin_auth_rate_limit_validation_and_size_errors(self):
         _, _, auth = self.make_app('auth', API_ACCESS_KEY='secret')
@@ -82,7 +99,7 @@ class HttpMiddlewareTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_disconnect_cancels_model_and_logs_matching_call_id(self):
         app, services, client = self.make_app()
         loaded = await self.load_session(client)
-        session = services.session_store.get(loaded['session_id'])
+        session = services.session_store.get(loaded['session_id'], owner=loaded['user_uuid'])
         started, model_cancelled = asyncio.Event(), asyncio.Event()
 
         async def pending_model(**_kwargs):

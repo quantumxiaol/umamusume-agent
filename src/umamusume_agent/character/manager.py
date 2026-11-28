@@ -46,11 +46,13 @@ class CharacterManager:
         Returns:
             角色目录路径
         """
-        resolved = self._resolve_character_dir(character_name)
-        if resolved:
-            return resolved
         dir_name = self._normalize_character_name(character_name)
-        return self.characters_dir / dir_name
+        if not dir_name or dir_name in {".", ".."} or any(c in dir_name for c in ("/", "\\", "\0")):
+            raise FileNotFoundError("Unknown character")
+        directory = self._resolve_character_dir(character_name) or self.characters_dir / dir_name
+        if directory.resolve().parent != self.characters_dir.resolve():
+            raise FileNotFoundError("Unknown character")
+        return directory
 
     def _resolve_character_dir(self, character_name: str) -> Optional[Path]:
         normalized = self._normalize_character_name(character_name)
@@ -149,13 +151,13 @@ class CharacterManager:
             ValueError: 配置文件格式错误
         """
         # 检查内存缓存
-        cache_key = character_name.lower()
+        cache_key = self.get_character_dir(character_name).name
         if cache_key in self._cache and not force_rebuild:
             logger.info(f"Character '{character_name}' loaded from memory cache")
             return self._cache[cache_key]
         
         # 检查文件系统缓存
-        if self.character_exists(character_name) and not force_rebuild:
+        if self.character_exists(character_name):
             character = await self._load_from_file(character_name)
             self._cache[cache_key] = character
             logger.info(f"Character '{character_name}' loaded from disk cache")
@@ -164,8 +166,7 @@ class CharacterManager:
         # 缓存未命中且未发现配置文件，抛出异常
         logger.error(f"Character '{character_name}' not found in cache or disk.")
         raise FileNotFoundError(
-            f"Character '{character_name}' not found. "
-            f"Please ensure it exists in {self.get_character_dir(character_name)}"
+            f"Character '{character_name}' not found."
         )
     
     async def _load_from_file(self, character_name: str) -> CharacterConfig:
@@ -191,7 +192,7 @@ class CharacterManager:
             return character
         except Exception as e:
             logger.error(f"Failed to load character config from {config_file}: {e}")
-            raise ValueError(f"Invalid character config file: {config_file}") from e
+            raise ValueError("Invalid character config file") from e
     
     async def _save_to_file(self, character: CharacterConfig) -> None:
         """
@@ -255,7 +256,7 @@ class CharacterManager:
             character_name: 角色名称，如果为None则清除所有缓存
         """
         if character_name:
-            cache_key = character_name.lower()
+            cache_key = self.get_character_dir(character_name).name
             if cache_key in self._cache:
                 del self._cache[cache_key]
                 logger.info(f"Cache cleared for character '{character_name}'")

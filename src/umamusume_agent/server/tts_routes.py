@@ -4,12 +4,14 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 
 from ..dialogue.protocol import StructuredReply
 from ..dialogue.session import DialogueSession
 from ..tts import MCPToolError, VoiceService
-from .http_utils import require_valid_user_uuid
+from ..tts.models import tts_context_start
+from ..character import CharacterManager
+from .identity import Owner
 from .schemas import DialogueRequest
 
 logger = logging.getLogger(__name__)
@@ -42,11 +44,13 @@ def _single_tts_context_events(
 ) -> list[Dict[str, Any]]:
     """Render the public prefix before the current assistant utterance."""
 
-    history = list(session.history)
+    history = session.history
+    end = len(history)
     if history and history[-1].get("role") == "assistant":
-        history = history[:-1]
+        end -= 1
+    start = tts_context_start(end)
     events: list[Dict[str, Any]] = []
-    for index, message in enumerate(history, start=1):
+    for index, message in enumerate(history[start:end], start=start + 1):
         role = str(message.get("role") or "")
         content = str(message.get("content") or "").strip()
         if not content:
@@ -112,46 +116,51 @@ async def submit_single_voice(
     )
 
 
-def create_tts_router(*, voice_service: VoiceService) -> APIRouter:
+def create_tts_router(*, voice_service: VoiceService, character_manager: CharacterManager) -> APIRouter:
     router = APIRouter()
 
     @router.get("/audio")
-    async def get_audio(path: str):
-        if not path:
-            raise HTTPException(status_code=400, detail="Missing audio path")
-        audio_path = Path(path)
-        if not audio_path.exists():
-            raise HTTPException(status_code=404, detail="Audio file not found")
-        if not voice_service.is_allowed_audio_path(audio_path):
-            raise HTTPException(status_code=403, detail="Audio path not allowed")
+    @router.head("/audio")
+    async def get_audio(character: str):
+        """Public preview of the reference recording selected by a character card."""
+        try:
+            card = await character_manager.load_character(character)
+            voice = card.get_voice_config()
+            audio_path = Path(voice.get("ref_audio_path") or "").resolve()
+        except (FileNotFoundError, ValueError, OSError):
+            raise HTTPException(status_code=404, detail="Voice preview unavailable")
+        if (voice.get("no_voice") or not audio_path.is_relative_to(voice_service.characters_dir.resolve())
+                or audio_path.suffix.lower() not in {".wav", ".mp3", ".ogg", ".flac", ".m4a"}
+                or not audio_path.is_file()):
+            raise HTTPException(status_code=404, detail="Voice preview unavailable")
         return FileResponse(audio_path)
 
     @router.get("/tts/jobs/{job_id}")
-    async def get_tts_job(job_id: str, user_uuid: str):
+    async def get_tts_job(job_id: str, owner: Owner):
         try:
             return await voice_service.get_job(
                 job_id=job_id,
-                user_uuid=require_valid_user_uuid(user_uuid),
+                user_uuid=owner,
             )
         except MCPToolError as exc:
             raise HTTPException(status_code=404, detail="TTS job not found") from exc
 
     @router.delete("/tts/jobs/{job_id}")
-    async def cancel_tts_job(job_id: str, user_uuid: str):
+    async def cancel_tts_job(job_id: str, owner: Owner):
         try:
             return await voice_service.cancel_job(
                 job_id=job_id,
-                user_uuid=require_valid_user_uuid(user_uuid),
+                user_uuid=owner,
             )
         except MCPToolError as exc:
             raise HTTPException(status_code=404, detail="TTS job not found") from exc
 
     @router.get("/tts/jobs/{job_id}/audio")
-    async def get_tts_job_audio(job_id: str, user_uuid: str):
+    async def get_tts_job_audio(job_id: str, owner: Owner):
         try:
             audio_path = await voice_service.resolve_job_audio(
                 job_id=job_id,
-                user_uuid=require_valid_user_uuid(user_uuid),
+                user_uuid=owner,
             )
         except (MCPToolError, FileNotFoundError) as exc:
             raise HTTPException(
@@ -165,21 +174,5 @@ def create_tts_router(*, voice_service: VoiceService) -> APIRouter:
                 "Pragma": "no-cache",
             },
         )
-
-    @router.head("/audio")
-    async def head_audio(path: str):
-        if not path:
-            raise HTTPException(status_code=400, detail="Missing audio path")
-        audio_path = Path(path)
-        if not audio_path.exists():
-            raise HTTPException(status_code=404, detail="Audio file not found")
-        if not voice_service.is_allowed_audio_path(audio_path):
-            raise HTTPException(status_code=403, detail="Audio path not allowed")
-        headers = {
-            "Content-Length": str(audio_path.stat().st_size),
-            "Accept-Ranges": "bytes",
-        }
-        return Response(status_code=200, headers=headers)
-
 
     return router

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from typing import Any
 
 from ..director.context import (
@@ -12,7 +13,7 @@ from ..director.context import (
     _cast_payload,
     _event_packet,
     _system_message,
-    scene_state_payload,
+    scene_state_update,
 )
 from ..director.models import ActorInstance, SceneTemplate
 from ..director.timeline import SceneTimeline
@@ -37,6 +38,7 @@ logical_actor_bindings 显式给出对话身份与实时舞台身份的对应关
 对 remote_actors 中缺席角色的“快过来”“到我身边”用 actor.approach 表达召回，“跟着我”“和我一起走”用 actor.follow 表达召回，target_actor_id 必须是当前 live_stage.actors 中的真实角色；前端会先 travel 再执行本地 approach/follow。不要为缺席角色输出 move_to、face、face_actor、stop、stop_follow 等本地动作。
 “跟着我走”“跟随某人”等要求目标继续移动后仍追随的指令使用 actor.follow；同图“停止跟随”“别跟着我”使用 actor.stop_follow。actor.approach 只表示走近一次，不表示持续跟随。live_stage 中 following_actor_id 非空表示角色当前已经处于跟随模式，避免无意义地重复启用。
 需要同图角色在原地转向某人、看向某人时使用 actor.face_actor，不要根据坐标自行猜测 actor.face 的绝对方向。actor.approach 到达后会自动面向目标，不需要再追加 face 动作。
+live_stage 是完整舞台快照。后续 live_stage_patch 只列出变化的顶层字段，数组整体替换，null 表示移除，其余沿用上轮状态。
 角色对白不放进 stage_actions，服务会在角色回复生成后追加 dialogue.say；remote_actors 也可以正常回复。
 JSON 顶层格式与普通导演计划相同，但必须额外包含 \"stage_actions\": []。"""
 
@@ -79,11 +81,6 @@ class StageDirectorContextBuilder(DirectorContextBuilder):
             0,
             int(self.settings.DIRECTOR_ROLE_REINJECTION_INTERVAL_REPLIES),
         )
-        if thread.reply_count > 0 and interval > 0 and thread.reply_count % interval == 0:
-            thread.append(
-                "system",
-                f"{DIRECTOR_SYSTEM_PROMPT}\n\n{STAGE_DIRECTOR_INSTRUCTION}",
-            )
         events = timeline.since(thread.last_seen_sequence)
         instruction = (
             "角色本轮已经完成回复。结合训练员输入、角色的语言动作与对白、"
@@ -95,11 +92,21 @@ class StageDirectorContextBuilder(DirectorContextBuilder):
             else "为当前最新事件制定一次导演与舞台计划。"
         )
         packet = {
-            "current_scene_state": scene_state_payload(timeline.state),
-            "live_stage": stage_context,
+            **scene_state_update(thread, timeline.state),
             "new_events": _event_packet(events),
             "instruction": instruction,
         }
+        previous = thread.last_live_stage
+        if previous is None or previous.get("scene_id") != stage_context.get("scene_id"):
+            packet["live_stage"] = stage_context
+        else:
+            patch = {k: v for k, v in stage_context.items() if k not in previous or previous[k] != v}
+            patch.update({k: None for k in previous if k not in stage_context})
+            if patch:
+                packet["live_stage_patch"] = patch
+        thread.last_live_stage = deepcopy(stage_context)
+        if thread.reply_count > 0 and interval > 0 and thread.reply_count % interval == 0:
+            packet["backend_reminder"] = f"{DIRECTOR_SYSTEM_PROMPT}\n\n{STAGE_DIRECTOR_INSTRUCTION}"
         thread.append(
             "user",
             json.dumps(packet, ensure_ascii=False, separators=(",", ":")),

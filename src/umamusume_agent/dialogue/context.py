@@ -108,24 +108,27 @@ class LegacyDialogueContextBuilder:
         self,
         messages: list[dict[str, Any]],
         history: Sequence[dict[str, Any]],
+        start: int,
     ) -> None:
-        if (
-            not self.hidden_reinjection_enabled
-            or self.hidden_reinjection_interval_messages <= 0
-        ):
-            messages.extend(history)
-            return
-
+        interval = self.hidden_reinjection_interval_messages if self.hidden_reinjection_enabled else 0
+        json_enabled = is_json_reply_enabled(self.settings)
         last_reminder_boundary = 0
-        for index, message in enumerate(history):
-            boundary = index // self.hidden_reinjection_interval_messages
+        if interval and start >= interval:
+            # Only a preceding user in the same interval could already have
+            # consumed the reminder due at the first visible absolute index.
+            boundary = start // interval
+            consumed = any(history[i].get("role") == "user" for i in range(boundary * interval, start))
+            last_reminder_boundary = max(0, boundary if consumed else boundary - 1)
+        for index in range(start, len(history)):
+            message = _json_history_message(history[index]) if json_enabled else history[index]
+            boundary = index // interval if interval else 0
             if message.get("role") == "user" and boundary > last_reminder_boundary:
                 # Attach to the first new user message after a boundary. Never
                 # amend an earlier message when more history arrives, and keep
                 # the reminder on that same message on every subsequent build.
                 reminder = (
                     HIDDEN_JSON_FORMAT_REINJECTION_PROMPT
-                    if is_json_reply_enabled(self.settings)
+                    if json_enabled
                     else HIDDEN_LEGACY_FORMAT_REINJECTION_PROMPT
                 )
                 message = {
@@ -141,6 +144,7 @@ class LegacyDialogueContextBuilder:
         character: CharacterConfig,
         history: Sequence[dict[str, Any]],
         text_only: bool = False,
+        history_start: int = 0,
     ) -> CharacterReplyContext:
         json_enabled = is_json_reply_enabled(self.settings)
         response_instruction = (
@@ -164,9 +168,5 @@ class LegacyDialogueContextBuilder:
             system_message["cache_control"] = {"type": "ephemeral"}
 
         messages = [system_message]
-        model_history = (
-            [_json_history_message(message) for message in history]
-            if json_enabled else history
-        )
-        self._append_history(messages, model_history)
+        self._append_history(messages, history, max(0, min(history_start, len(history))))
         return CharacterReplyContext(messages=messages)

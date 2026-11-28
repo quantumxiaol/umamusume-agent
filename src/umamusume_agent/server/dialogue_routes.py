@@ -5,7 +5,7 @@ import logging
 import shutil
 from contextlib import AsyncExitStack
 from datetime import datetime
-from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -13,23 +13,31 @@ from fastapi.responses import StreamingResponse
 
 from ..character import CharacterManager
 from ..dialogue.history import (
-    InvalidHistoryImport, collect_history_messages, iter_user_history_files,
+    InvalidHistoryImport, collect_history_messages, has_recorded_dialogue, iter_user_history_files, load_history_memory,
+    load_persistent_history,
     name_tokens, normalize_import_messages, parse_history_file, resolve_character_query_names,
 )
-from ..dialogue.protocol import is_json_reply_enabled
+from ..dialogue.protocol import is_json_reply_enabled, to_compact_context_message
 from ..dialogue.history_order import history_timestamp_key
-from ..dialogue.memory import checkpoint_payload, checkpoint_history_payload
+from ..dialogue.memory import canonical_message, checkpoint_history_payload, checkpoint_matches, checkpoint_payload
 from ..dialogue.service import DialogueService
 from ..llm_usage import DeepSeekUsageTracker
 from ..input_limits import validate_history_size
+from ..legacy_history import RESTORED_DIALOGUES
 from ..tts import VoiceService
-from .http_utils import require_valid_user_uuid, translate_llm_exception
+from .http_utils import translate_llm_exception
+from .identity import Owner, check_owner
 from .schemas import DialogueRequest, HistoryImportRequest, LoadCharacterRequest
 from .sessions import DialogueSessionStore
 from .dialogue_turns import execute_dialogue_turn, progress_events, stream_legacy_with_memory
 from .tts_routes import should_generate_voice, submit_single_voice
 
 logger = logging.getLogger(__name__)
+
+
+def _same_context_message(previous: dict, incoming: dict) -> bool:
+    context = to_compact_context_message(incoming)
+    return previous == context or canonical_message(previous) == canonical_message(context)
 
 
 def create_dialogue_router(
@@ -39,13 +47,20 @@ def create_dialogue_router(
 ) -> APIRouter:
     router = APIRouter()
 
+    def owned_session(session_id: str, owner: str):
+        session = session_store.get(session_id, owner=owner)
+        if session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        return session
+
     @router.post("/load_character")
-    async def load_character(request: LoadCharacterRequest):
+    async def load_character(request: LoadCharacterRequest, owner: Owner):
         """
         加载角色并创建会话
 
         返回: {session_id: str, character_name: str, system_prompt: str}
         """
+        check_owner(owner, request.user_uuid)
         try:
             logger.info(f"Loading character: {request.character_name}")
 
@@ -56,7 +71,7 @@ def create_dialogue_router(
             )
 
             # 创建会话
-            session = session_store.create(character, user_uuid=request.user_uuid)
+            session = session_store.create(character, user_uuid=owner)
 
             return {
                 "session_id": session.session_id,
@@ -70,10 +85,8 @@ def create_dialogue_router(
                 "restored_history_messages": len(session.history),
                 "context_checkpoint": checkpoint_payload(session),
                 "context_checkpoints": checkpoint_history_payload(session),
-                "output_dir": str(session.output_dir),
-                "history_file": str(session.history_file),
                 "voice_preview_url": (
-                    voice_service.build_audio_url(Path(character.get_voice_config()["ref_audio_path"]))
+                    voice_service.preview_url(character)
                     if settings.ENABLE_TTS and character.get_voice_config().get("ref_audio_path")
                     else None
                 ),
@@ -85,18 +98,16 @@ def create_dialogue_router(
 
         except Exception as e:
             logger.error(f"Failed to load character: {e}")
-            raise HTTPException(status_code=500, detail=f"加载角色失败: {str(e)}")
+            raise HTTPException(status_code=500, detail="加载角色失败")
 
     @router.post("/chat")
-    async def chat(request: DialogueRequest):
+    async def chat(request: DialogueRequest, owner: Owner):
         """
         发送消息并获取回复（非流式）
 
         返回: {action: str, dialogue: str, message: object, voice: object (optional)}
         """
-        session = session_store.get(request.session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="会话不存在")
+        session = owned_session(request.session_id, owner)
 
         try:
             turn_result, result = await execute_dialogue_turn(
@@ -124,15 +135,13 @@ def create_dialogue_router(
             raise translate_llm_exception(e)
 
     @router.post("/chat_stream")
-    async def chat_stream(request: DialogueRequest):
+    async def chat_stream(request: DialogueRequest, owner: Owner):
         """
         发送消息并流式获取回复
 
         返回: SSE 流
         """
-        session = session_store.get(request.session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="会话不存在")
+        session = owned_session(request.session_id, owner)
 
         async def event_generator() -> AsyncGenerator[str, None]:
             try:
@@ -196,9 +205,8 @@ def create_dialogue_router(
         )
 
     @router.get("/sessions")
-    async def list_sessions():
-        """列出所有活跃会话"""
-        session_store.cleanup_expired()
+    async def list_sessions(owner: Owner):
+        """列出当前浏览器的活跃会话"""
         return [
             {
                 "session_id": s.session_id,
@@ -208,47 +216,40 @@ def create_dialogue_router(
                 "last_active_at": s.last_active_at.isoformat(),
                 "message_count": s.message_count,
                 "history_size": len(s.history),
-                "output_dir": str(s.output_dir),
-                "history_file": str(s.history_file),
             }
-            for s in session_store.sessions.values()
+            for s in session_store.sessions.values() if s.user_uuid == owner and not session_store.is_expired(s)
         ]
 
     @router.delete("/session/{session_id}")
-    async def delete_session(session_id: str):
+    async def delete_session(session_id: str, owner: Owner):
         """删除会话"""
-        session = session_store.sessions.get(session_id)
-        if session:
-            async with session.lock:
-                session_store.sessions.pop(session_id, None)
-                session.mark_closed("deleted_by_api")
-            return {"status": "deleted", "session_id": session_id}
-        else:
-            raise HTTPException(status_code=404, detail="会话不存在")
+        session = owned_session(session_id, owner)
+        async with session.lock:
+            session_store.sessions.pop(session_id, None)
+            session.mark_closed("deleted_by_api")
+        return {"status": "deleted", "session_id": session_id}
 
     @router.get("/session/{session_id}/context")
-    async def get_context(session_id: str, user_uuid: str):
-        session = session_store.get(session_id)
-        if not session or session.user_uuid != require_valid_user_uuid(user_uuid):
-            raise HTTPException(status_code=404, detail="会话不存在")
+    async def get_context(session_id: str, owner: Owner):
+        session = owned_session(session_id, owner)
         return {"context_checkpoint": checkpoint_payload(session),
                 "context_checkpoints": checkpoint_history_payload(session),
                 "history_size": len(session.history), "busy": session.lock.locked()}
 
     @router.get("/history")
     async def get_history(
-        user_uuid: str,
+        owner: Owner,
         character_name: Optional[str] = None,
         limit: int = 200,
+        restored_only: bool = False,
     ):
         """查询用户历史对话，支持按角色过滤。"""
-        normalized_user_uuid = require_valid_user_uuid(user_uuid)
         if limit < 0:
             raise HTTPException(status_code=400, detail="limit must be >= 0")
 
         all_messages = collect_history_messages(
-            session_store.history_dir, normalized_user_uuid,
-            character_name=character_name, character_manager=character_manager,
+            session_store.history_dir, owner,
+            character_name=character_name, character_manager=character_manager, restored_only=restored_only,
         )
         total_messages = len(all_messages)
         if limit > 0:
@@ -278,22 +279,31 @@ def create_dialogue_router(
             reverse=True,
         )
 
-        return {
-            "user_uuid": normalized_user_uuid,
+        result = {
+            "user_uuid": owner,
             "character_name": character_name,
             "total_messages": total_messages,
             "returned_messages": len(messages),
             "limit": limit,
             "messages": messages,
             "characters": characters,
+            "has_restored_archive": (session_store.history_dir / owner / RESTORED_DIALOGUES).is_dir(),
         }
+        if restored_only and character_name and len(messages) == total_messages and messages:
+            try:
+                character = await character_manager.load_character(character_name)
+            except (FileNotFoundError, ValueError):
+                return result
+            view = SimpleNamespace(user_uuid=owner, character=character, context_builder=session_store.context_builder,
+                                   history=[to_compact_context_message(item) for item in messages])
+            view.checkpoint, view.checkpoints = load_history_memory(session_store.history_dir, view, restored_only=True)
+            result.update(context_checkpoint=checkpoint_payload(view), context_checkpoints=checkpoint_history_payload(view))
+        return result
 
     @router.post("/history/import")
-    async def import_history(request: HistoryImportRequest):
+    async def import_history(request: HistoryImportRequest, owner: Owner):
         """导入历史对话到当前 session，使其参与后续 LLM 上下文。"""
-        session = session_store.get(request.session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="会话不存在")
+        session = owned_session(request.session_id, owner)
 
         if request.messages:
             try:
@@ -305,17 +315,44 @@ def create_dialogue_router(
         else:
             raise HTTPException(status_code=400, detail="No valid messages to import")
         source = (request.source or "manual").strip()[:80] or "manual"
+        replace_current = request.replace_current
+        checkpoint = request.context_checkpoint
+        checkpoints = request.context_checkpoints
         async with session.lock:
             try:
                 # Normalization can expand legacy representations; check the
                 # effective import (and existing history for append) before any
                 # clear/write in import_messages.
-                prospective = messages if request.replace_current else [*session.history, *messages]
-                validate_history_size(prospective, request.context_checkpoint, request.context_checkpoints)
+                prospective = messages if replace_current else [*session.history, *messages]
+                validate_history_size(prospective, checkpoint, checkpoints)
             except ValueError as exc:
                 raise HTTPException(status_code=413, detail=str(exc)) from exc
-            session.import_messages(messages, replace_current=request.replace_current, source=source,
-                                    checkpoint=request.context_checkpoint, checkpoints=request.context_checkpoints)
+            if source == "browser_recovery":
+                # Other tabs have separate sessions. Check their committed turns and
+                # clears too, then append only the missing suffix under this lock.
+                directory = session_store.history_dir
+                persisted = load_persistent_history(directory, owner, session.character, history_max_messages=0)
+                expected = persisted[-session.history_max_messages:] if session.history_max_messages else persisted
+                if (session.history != expected or len(persisted) > len(messages)
+                        or (not persisted and has_recorded_dialogue(directory, owner, session.character))
+                        or not all(_same_context_message(a, b) for a, b in zip(persisted, messages))):
+                    raise HTTPException(status_code=409, detail="服务器历史已有更新，已保留现有记录。")
+                messages = messages[len(persisted):]
+                replace_current = not persisted
+                if session.checkpoint:
+                    if not checkpoint or session.checkpoint.revision >= checkpoint.revision:
+                        checkpoint = session.checkpoint
+                    else:
+                        next_history = [*session.history, *(to_compact_context_message(m) for m in messages)]
+                        if not checkpoint_matches(session, checkpoint, next_history):
+                            checkpoint = session.checkpoint
+                audits = {cp.checkpoint_id: cp for cp in session.checkpoints}
+                for cp in checkpoints or ():
+                    audits.setdefault(cp.checkpoint_id, cp)
+                checkpoints = list(audits.values())
+            if messages or replace_current or checkpoint != session.checkpoint or checkpoints != session.checkpoints:
+                session.import_messages(messages, replace_current=replace_current, source=source,
+                                        checkpoint=checkpoint, checkpoints=checkpoints)
 
         return {
             "status": "imported",
@@ -324,16 +361,14 @@ def create_dialogue_router(
             "character_name": session.character.name_en or session.character.name_zh,
             "imported_messages": len(messages),
             "history_size": len(session.history),
-            "replace_current": request.replace_current,
-            "history_file": str(session.history_file),
+            "replace_current": replace_current,
             "context_checkpoint": checkpoint_payload(session),
             "context_checkpoints": checkpoint_history_payload(session),
         }
 
     @router.delete("/history")
-    async def clear_history(user_uuid: str, character_name: str):
+    async def clear_history(owner: Owner, character_name: str):
         """清除指定用户与指定角色的历史对话。"""
-        normalized_user_uuid = require_valid_user_uuid(user_uuid)
         query_names = resolve_character_query_names(character_name, character_manager)
         query_tokens = name_tokens(query_names)
         if not query_tokens:
@@ -341,7 +376,7 @@ def create_dialogue_router(
 
         # Serialize clear with in-flight compaction, import and generation.
         matching = [s for s in session_store.sessions.values()
-                    if s.user_uuid == normalized_user_uuid and name_tokens([
+                    if s.user_uuid == owner and name_tokens([
                         s.character.name_en, s.character.name_zh, s.character.name_jp,
                     ]) & query_tokens]
         async with AsyncExitStack() as locks:
@@ -349,7 +384,7 @@ def create_dialogue_router(
                 await locks.enter_async_context(session.lock)
             deleted_files = 0
             deleted_messages = 0
-            for history_file in iter_user_history_files(session_store.history_dir, normalized_user_uuid):
+            for history_file in iter_user_history_files(session_store.history_dir, owner):
                 try:
                     file_messages, file_character_names = parse_history_file(history_file)
                 except Exception:
@@ -372,7 +407,7 @@ def create_dialogue_router(
 
             cleared_active_sessions = 0
             for session in session_store.sessions.values():
-                if session.user_uuid != normalized_user_uuid:
+                if session.user_uuid != owner:
                     continue
                 session_tokens = name_tokens(
                     [
@@ -398,7 +433,7 @@ def create_dialogue_router(
 
         return {
             "status": "deleted",
-            "user_uuid": normalized_user_uuid,
+            "user_uuid": owner,
             "character_name": character_name,
             "deleted_files": deleted_files,
             "deleted_messages": deleted_messages,

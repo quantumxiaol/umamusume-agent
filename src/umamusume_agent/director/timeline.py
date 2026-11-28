@@ -59,9 +59,8 @@ class SceneTimeline:
         include_hidden: bool = False,
     ) -> list[SceneEvent]:
         result: list[SceneEvent] = []
-        for event in self.events:
-            if event.sequence <= sequence:
-                continue
+        # append() assigns contiguous one-based sequence numbers, including hidden events.
+        for event in self.events[max(0, sequence):]:
             if event.hidden and not include_hidden:
                 continue
             if actor_id and event.visible_to != "all":
@@ -71,8 +70,4 @@ class SceneTimeline:
         return result
 
     def public_events(self, *, since: int = 0) -> list[SceneEvent]:
-        return [
-            event
-            for event in self.events
-            if event.sequence > since and not event.hidden
-        ]
+        return self.since(since)

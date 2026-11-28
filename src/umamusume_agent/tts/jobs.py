@@ -60,7 +60,6 @@ class TTSJobManager:
         self.job_ttl_seconds = max(0, job_ttl_seconds)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrent_jobs))
         self._jobs: dict[str, TTSJobSnapshot] = {}
-        self._requests: dict[str, TTSSubmitRequest] = {}
         self._idempotency: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._lock = asyncio.Lock()
@@ -105,10 +104,9 @@ class TTSJobManager:
                 audio_format=self.audio_format,
             )
             self._jobs[job_id] = snapshot
-            self._requests[job_id] = request
             self._idempotency[idempotency_key] = job_id
             task = asyncio.create_task(
-                self._run(job_id),
+                self._run(job_id, request),
                 name=f"tts-job-{job_id}",
             )
             self._tasks[job_id] = task
@@ -190,11 +188,10 @@ class TTSJobManager:
         ]
         for job_id in expired:
             snapshot = self._jobs.pop(job_id)
-            self._requests.pop(job_id, None)
             self._tasks.pop(job_id, None)
-            for key, value in list(self._idempotency.items()):
-                if value == job_id:
-                    self._idempotency.pop(key, None)
+            self._idempotency.pop(
+                f"{snapshot.user_uuid}:{snapshot.source_session_id}:{snapshot.utterance_id}:{snapshot.speaker_id}", None,
+            )
             audio_path = Path(snapshot.audio_path) if snapshot.audio_path else None
             if (
                 audio_path is not None
@@ -228,8 +225,7 @@ class TTSJobManager:
         payload["updated_at"] = datetime.now()
         self._jobs[job_id] = TTSJobSnapshot.model_validate(payload)
 
-    async def _run(self, job_id: str) -> None:
-        request = self._requests[job_id]
+    async def _run(self, job_id: str, request: TTSSubmitRequest) -> None:
         output_path: Path | None = None
         try:
             async with self._semaphore:

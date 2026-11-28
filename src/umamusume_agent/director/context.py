@@ -60,6 +60,7 @@ class PromptThread:
     reply_count: int = 0
     last_scene_state: dict[str, Any] | None = None
     token_ratio: float = 0.5
+    last_live_stage: dict[str, Any] | None = None
 
     def append(self, role: str, content: str) -> None:
         self.messages.append({"role": role, "content": content})

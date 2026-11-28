@@ -1,12 +1,14 @@
 import json
+import os
+import secrets
 from typing import Callable, Dict, Any, Iterable, Tuple
 
 import requests
 
 
-def _post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def _post_json(url: str, payload: Dict[str, Any], headers: dict) -> Dict[str, Any]:
     try:
-        response = requests.post(url, json=payload, timeout=600)
+        response = requests.post(url, json=payload, headers=headers, timeout=600, allow_redirects=False)
         if response.status_code == 200:
             return response.json()
         return {"error": f"HTTP {response.status_code}: {response.text}"}
@@ -14,9 +16,9 @@ def _post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": f"Request failed: {exc}"}
 
 
-def _get_json(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
+def _get_json(url: str, params: Dict[str, Any], headers: dict) -> Dict[str, Any]:
     try:
-        response = requests.get(url, params=params, timeout=600)
+        response = requests.get(url, params=params, headers=headers, timeout=600, allow_redirects=False)
         if response.status_code == 200:
             return response.json()
         return {"error": f"HTTP {response.status_code}: {response.text}"}
@@ -24,9 +26,9 @@ def _get_json(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": f"Request failed: {exc}"}
 
 
-def _delete_json(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
+def _delete_json(url: str, params: Dict[str, Any], headers: dict) -> Dict[str, Any]:
     try:
-        response = requests.delete(url, params=params, timeout=600)
+        response = requests.delete(url, params=params, headers=headers, timeout=600, allow_redirects=False)
         if response.status_code == 200:
             return response.json()
         return {"error": f"HTTP {response.status_code}: {response.text}"}
@@ -67,13 +69,17 @@ class UmamusumeClient:
     赛马娘对话 Agent 客户端，支持流式和非流式两种模式。
     """
 
-    def __init__(self, server_url: str = "http://127.0.0.1:1111"):
+    def __init__(self, server_url: str = "http://127.0.0.1:1111", *, user_token: str | None = None,
+                 api_key: str | None = None):
         """
         初始化客户端。
         
         :param server_url: 服务器基础地址，默认 http://127.0.0.1:1111
         """
         self.server_url = server_url.rstrip('/')
+        self._headers = {"X-User-Token": user_token or os.getenv("UMAMUSUME_USER_TOKEN") or secrets.token_hex(32)}
+        if key := (api_key if api_key is not None else os.getenv("API_ACCESS_KEY")):
+            self._headers["X-API-Key"] = key
         self.load_url = f"{self.server_url}/load_character"
         self.chat_url = f"{self.server_url}/chat"
         self.chatstream_url = f"{self.server_url}/chat_stream"
@@ -90,7 +96,7 @@ class UmamusumeClient:
             "force_rebuild": force_rebuild,
             "user_uuid": user_uuid,
         }
-        return _post_json(self.load_url, payload)
+        return _post_json(self.load_url, payload, self._headers)
 
     def chat(
         self,
@@ -114,7 +120,7 @@ class UmamusumeClient:
             "generate_voice": generate_voice,
             "text_only": text_only,
         }
-        return _post_json(self.chat_url, payload)
+        return _post_json(self.chat_url, payload, self._headers)
 
     def chat_stream(
         self,
@@ -144,6 +150,8 @@ class UmamusumeClient:
                 self.chatstream_url,
                 json=payload,
                 stream=True,
+                headers=self._headers,
+                allow_redirects=False,
                 timeout=600,
             )
             if response.status_code != 200:
@@ -176,11 +184,11 @@ class UmamusumeClient:
         }
         if character_name:
             params["character_name"] = character_name
-        return _get_json(self.history_url, params)
+        return _get_json(self.history_url, params, self._headers)
 
     def clear_history(self, user_uuid: str, character_name: str) -> Dict[str, Any]:
         params = {
             "user_uuid": user_uuid,
             "character_name": character_name,
         }
-        return _delete_json(self.history_url, params)
+        return _delete_json(self.history_url, params, self._headers)

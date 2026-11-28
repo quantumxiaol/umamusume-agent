@@ -8,12 +8,13 @@ import axios from 'axios';
 import * as inputLimits from '../src/services/inputLimits.js';
 import { createRateLimitTracker } from '../src/services/rateLimit.js';
 
-async function setup({ status = 429, headers = {}, data = { retry_after: 3 } } = {}) {
+async function setup({ status = 429, headers = {}, data = { retry_after: 3 }, ownerProtocol = 1 } = {}) {
   let now = 0;
   const tracker = createRateLimitTracker(() => now);
   const calls = [];
   const context = vm.createContext({ console, URL, TextDecoder,
-    fetch: async (url) => {
+    fetch: async (url, options) => {
+      assert.equal(options.headers['X-User-Token'], '11'.repeat(32));
       calls.push(url);
       return new Response(JSON.stringify(data), { status, headers });
     },
@@ -24,12 +25,18 @@ async function setup({ status = 429, headers = {}, data = { retry_after: 3 } } =
   await module.link((specifier) => {
     const exports = specifier === 'axios' ? { default: { create: (config) => axios.create({
       ...config, adapter: async (request) => {
+        if (request.url === '/capabilities') {
+          assert.equal(request.headers['X-User-Token'], undefined);
+          if (ownerProtocol === null) throw { response: { status: 404, data: {} }, config: request };
+          return { status: 200, data: { browser_owner_token: ownerProtocol }, config: request };
+        }
+        if (request.url !== '/characters') assert.equal(request.headers['X-User-Token'], '11'.repeat(32));
         calls.push(request.url);
         const response = { status, headers, data, config: request };
         if (status >= 400) throw Object.assign(new Error('HTTP error'), { config: request, response });
         return response;
       },
-    }) } } : specifier.endsWith('rateLimit') ? { rateLimits: tracker } : inputLimits;
+    }) } } : specifier.endsWith('browserIdentity') ? { browserIdentity: async () => ({ token: '11'.repeat(32) }) } : specifier.endsWith('rateLimit') ? { rateLimits: tracker } : inputLimits;
     return new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
     }, { context });
@@ -45,8 +52,17 @@ test('Axios 429 becomes a wait message and suppresses further same-bucket HTTP c
   assert.equal(calls.length, 1);
   advance(4000);
   assert.equal(calls.length, 1); // No automatic replay on expiry.
-  await assert.rejects(api.fetchCapabilities(), { status: 429 });
+  await assert.rejects(api.fetchCharacters(), { status: 429 });
   assert.equal(calls.length, 2);
+});
+
+test('an older deployment cannot receive a credential or a browser recovery archive', async () => {
+  for (const protocol of [0, null]) {
+    const { api, calls } = await setup({ ownerProtocol: protocol });
+    await assert.rejects(api.importHistory('session', [{ role: 'user', content: 'local only' }]), { code: 'OWNER_PROTOCOL' });
+    await assert.rejects(api.chatStream('session', 'local only'), { code: 'OWNER_PROTOCOL' });
+    assert.deepEqual(calls, []);
+  }
 });
 
 test('single and director streams share the chat cooldown and preserve structured errors', async () => {

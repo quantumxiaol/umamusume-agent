@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 
-from tests.server_support import test_settings
+from tests.server_support import AUTH_A, USER_A, test_settings
 from umamusume_agent.character.model import CharacterConfig, VoiceConfig
 from umamusume_agent.dialogue.history import parse_history_file
 from umamusume_agent.server.app import create_app
@@ -40,10 +40,10 @@ class HistoryContextCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 character_exists=lambda _: False,
             ),
         )
-        self.user_uuid = '00000000-0000-4000-8000-000000000001'
+        self.user_uuid = USER_A
         self.session = self.services.session_store.create(self.character, user_uuid=self.user_uuid)
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=create_app(services=self.services)), base_url='http://test',
+            transport=httpx.ASGITransport(app=create_app(services=self.services)), base_url='http://test', headers=AUTH_A,
         )
         self.addAsyncCleanup(self.client.aclose)
         self.raw_json = '{\n "dialogue": "明天见。", "action": "挥手。"\n}'

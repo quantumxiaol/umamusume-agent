@@ -13,10 +13,14 @@
 
 import argparse
 import getpass
+import hashlib
 import json
+import os
 import re
-import uuid
+import secrets
+import tempfile
 from datetime import datetime
+from pathlib import Path
 from .umamusume_client import UmamusumeClient
 
 
@@ -232,18 +236,23 @@ def _debug_json(value) -> str:
         return repr(value)
 
 
-def _derive_user_uuid_from_local_user() -> str:
-    username = (getpass.getuser() or "").strip() or "unknown"
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"umamusume-agent-cli:{username}"))
-
-
-def _resolve_user_uuid(user_uuid_arg: str | None) -> str:
-    if user_uuid_arg:
-        try:
-            return str(uuid.UUID(user_uuid_arg))
-        except ValueError:
-            print(f"{Colors.YELLOW}⚠ 提供的 user_uuid 非法，改用本机用户名派生 UUID。{Colors.NC}")
-    return _derive_user_uuid_from_local_user()
+def _cli_token(server_url: str, profile: str) -> str:
+    if token := os.getenv("UMAMUSUME_USER_TOKEN"):
+        return token
+    directory = Path.home() / ".config" / "umamusume-agent" / "credentials"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = hashlib.sha256(f"{server_url.rstrip('/')}\n{profile}".encode()).hexdigest()
+    path = directory / name
+    if not path.exists():
+        # Publish a complete mode-0600 credential even if two CLIs start together.
+        with tempfile.NamedTemporaryFile(dir=directory) as new:
+            new.write(secrets.token_hex(32).encode())
+            new.flush()
+            try:
+                os.link(new.name, path)
+            except FileExistsError:
+                pass
+    return path.read_text().strip()
 
 
 def _strip_dialogue_leading_punct(text: str) -> str:
@@ -516,12 +525,12 @@ def main():
         "--user-uuid",
         type=str,
         default=None,
-        help="指定用户 UUID；不传时默认由本机用户名稳定派生"
+        help="选择本机凭据档案，留空使用当前服务器的默认档案"
     )
 
     args = parser.parse_args()
 
-    client = UmamusumeClient(server_url=args.server_url)
+    client = UmamusumeClient(server_url=args.server_url, user_token=_cli_token(args.server_url, args.user_uuid or "default"))
 
     character_name = args.character
     if not character_name:
@@ -530,21 +539,17 @@ def main():
         print(f"{Colors.RED}未提供角色名称，退出。{Colors.NC}")
         return
 
-    cli_user_uuid = _resolve_user_uuid(args.user_uuid)
     load_result = client.load_character(
         character_name,
         force_rebuild=args.force_rebuild,
-        user_uuid=cli_user_uuid,
     )
     if "error" in load_result:
         print(f"{Colors.RED}加载角色失败: {load_result['error']}{Colors.NC}")
         return
 
-    # 以服务端回传为准（服务端会做规范化）
-    cli_user_uuid = load_result.get("user_uuid") or cli_user_uuid
+    cli_user_uuid = load_result["user_uuid"]
 
     session_id = load_result.get("session_id")
-    output_dir = load_result.get("output_dir")
     restored_history_messages = int(load_result.get("restored_history_messages") or 0)
     if not session_id:
         print(f"{Colors.RED}加载角色失败: 未返回 session_id{Colors.NC}")
@@ -558,8 +563,6 @@ def main():
     print(f"角色: {Colors.CYAN}{character_name}{Colors.NC}")
     print(f"User UUID: {Colors.CYAN}{cli_user_uuid}{Colors.NC}")
     print(f"已恢复历史: {Colors.CYAN}{restored_history_messages} 条{Colors.NC}")
-    if output_dir:
-        print(f"音频输出: {Colors.CYAN}{output_dir}{Colors.NC}")
     print(f"TTS: {Colors.CYAN}{'开启' if args.voice else '关闭'}{Colors.NC}")
     print(f"DEBUG: {Colors.CYAN}{'开启' if args.debug else '关闭'}{Colors.NC}")
     print(f"\n命令:")
@@ -619,13 +622,10 @@ def main():
                 cli_user_uuid = load_result.get("user_uuid") or cli_user_uuid
                 session_id = load_result.get("session_id")
                 character_name = new_name
-                output_dir = load_result.get("output_dir")
                 restored_history_messages = int(load_result.get("restored_history_messages") or 0)
                 print(f"\n{Colors.CYAN}已切换角色: {character_name}{Colors.NC}")
                 print(f"{Colors.CYAN}User UUID: {cli_user_uuid}{Colors.NC}")
                 print(f"{Colors.CYAN}已恢复历史: {restored_history_messages} 条{Colors.NC}")
-                if output_dir:
-                    print(f"{Colors.CYAN}音频输出: {output_dir}{Colors.NC}\n")
                 if args.debug:
                     print(f"{Colors.YELLOW}[DEBUG] load_character 响应:{Colors.NC}")
                     print(_debug_json(load_result))

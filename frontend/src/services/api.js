@@ -2,30 +2,40 @@
 import axios from 'axios';
 import { assertHistorySize, assertHistoryPayloadSize } from './inputLimits';
 import { rateLimits } from './rateLimit';
+import { browserIdentity } from './browserIdentity';
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:1111';
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:1111').replace(/\/+$/, '');
 export const API_ACCESS_KEY = import.meta.env.VITE_API_ACCESS_KEY || '';
 
-const buildAuthHeaders = (headers = {}) => {
-  if (!API_ACCESS_KEY) {
-    return headers;
+export const getBrowserUserUuid = async () => (await browserIdentity(API_BASE_URL)).userUuid;
+const sharedHeaders = API_ACCESS_KEY ? { 'X-API-Key': API_ACCESS_KEY } : {};
+const publicPaths = new Set(['/characters', '/capabilities', '/director/templates']);
+let capabilitiesRequest;
+let supportsOwnerToken = false;
+
+async function buildAuthHeaders() {
+  if (!supportsOwnerToken) {
+    try {
+      await fetchCapabilities();
+    } catch (error) {
+      if (![404, 405].includes(error.status)) throw error;
+    }
+    if (!supportsOwnerToken) {
+      throw Object.assign(new Error('后端尚未启用浏览器身份验证，请先更新后端。'), { code: 'OWNER_PROTOCOL' });
+    }
   }
-  return {
-    ...headers,
-    'X-API-Key': API_ACCESS_KEY,
-  };
-};
+  return { ...sharedHeaders, 'X-User-Token': (await browserIdentity(API_BASE_URL)).token };
+}
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
   timeout: 600000,
-  headers: buildAuthHeaders({
-    'Content-Type': 'application/json',
-  }),
+  headers: { 'Content-Type': 'application/json' },
 });
 
-apiClient.interceptors.request.use((request) => {
+apiClient.interceptors.request.use(async (request) => {
   rateLimits.check(request.url);
+  Object.assign(request.headers, publicPaths.has(request.url) ? sharedHeaders : await buildAuthHeaders());
   return request;
 });
 apiClient.interceptors.response.use((response) => response, (error) => {
@@ -39,7 +49,7 @@ const errorDetail = (detail) => (Array.isArray(detail)
   ? detail.map((item) => item.msg || String(item)).join('；') : String(detail || 'Unknown error'));
 
 const parseError = (error) => {
-  if (error.code === 'INPUT_LIMIT' || error.code === 'RATE_LIMIT') return error;
+  if (['INPUT_LIMIT', 'RATE_LIMIT', 'OWNER_PROTOCOL'].includes(error.code) || (!error.response && error.status)) return error;
   if (error.response) {
     const parsed = new Error(`Server Error: ${error.response.status} - ${errorDetail(error.response.data?.detail)}`);
     parsed.status = error.response.status;
@@ -84,13 +94,14 @@ export const loadCharacter = async (characterName, forceRebuild = false, userUui
   }
 };
 
-export const fetchCapabilities = async () => {
-  try {
-    const response = await apiClient.get('/capabilities');
-    return response.data || {};
-  } catch (error) {
-    throw parseError(error);
+export const fetchCapabilities = () => {
+  if (!capabilitiesRequest) {
+    capabilitiesRequest = apiClient.get('/capabilities').then(({ data }) => {
+      supportsOwnerToken = data?.browser_owner_token === 1;
+      return data || {};
+    }).catch((error) => { throw parseError(error); }).finally(() => { capabilitiesRequest = null; });
   }
+  return capabilitiesRequest;
 };
 
 export const fetchRecentLlmUsage = async (userUuid) => {
@@ -111,6 +122,15 @@ export const fetchTtsJob = async (jobId, userUuid) => {
       { params: { user_uuid: userUuid } },
     );
     return response.data || {};
+  } catch (error) {
+    throw parseError(error);
+  }
+};
+
+export const fetchJobAudio = async (jobId, signal) => {
+  try {
+    const response = await apiClient.get(`/tts/jobs/${encodeURIComponent(jobId)}/audio`, { responseType: 'blob', signal });
+    return response.data;
   } catch (error) {
     throw parseError(error);
   }
@@ -175,9 +195,7 @@ export const chatStream = async (
     rateLimits.check(url);
     const response = await fetch(url, {
       method: 'POST',
-      headers: buildAuthHeaders({
-        'Content-Type': 'application/json',
-      }),
+      headers: { 'Content-Type': 'application/json', ...await buildAuthHeaders() },
       body: JSON.stringify({
         session_id: sessionId,
         message,
@@ -260,13 +278,14 @@ export const chatStream = async (
   }
 };
 
-export const fetchHistory = async (userUuid, characterName = '', limit = 200) => {
+export const fetchHistory = async (userUuid, characterName = '', limit = 200, restoredOnly = false) => {
   try {
     const response = await apiClient.get('/history', {
       params: {
         user_uuid: userUuid,
         character_name: characterName || undefined,
         limit,
+        ...(restoredOnly ? { restored_only: true } : {}),
       },
     });
     return response.data || {};
@@ -451,9 +470,7 @@ export const directorTurnStream = async (
     rateLimits.check(url);
     const response = await fetch(url, {
       method: 'POST',
-      headers: buildAuthHeaders({
-        'Content-Type': 'application/json',
-      }),
+      headers: { 'Content-Type': 'application/json', ...await buildAuthHeaders() },
       body: JSON.stringify({
         session_id: sessionId,
         user_uuid: userUuid,

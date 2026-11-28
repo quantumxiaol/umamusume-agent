@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from tests.server_support import test_settings
+from tests.server_support import AUTH_A, USER_A, test_settings
 from tests.test_llm_usage import _response
 from umamusume_agent.character.model import CharacterConfig, VoiceConfig
 from umamusume_agent.dialogue.compaction import split_source
@@ -24,7 +24,7 @@ from umamusume_agent.server.app import create_app
 from umamusume_agent.server.schemas import HistoryImportMessage
 from umamusume_agent.server.services import build_services
 
-USER = '00000000-0000-4000-8000-000000000001'
+USER = USER_A
 OTHER = '00000000-0000-4000-8000-000000000002'
 
 
@@ -84,7 +84,7 @@ class CompactionTests(unittest.IsolatedAsyncioTestCase):
         self.llm = Llm()
         self.services = self.make_services()
         self.session = self.services.session_store.create(self.character, user_uuid=USER)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(services=self.services)), base_url='http://test')
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(services=self.services)), base_url='http://test', headers=AUTH_A)
         self.addAsyncCleanup(self.client.aclose)
 
     def make_services(self):
@@ -179,7 +179,7 @@ class CompactionTests(unittest.IsolatedAsyncioTestCase):
         loaded = await self.client.post('/load_character', json={'character_name': '测试角色', 'user_uuid': USER})
         self.assertEqual(loaded.status_code, 200)
         session_id = loaded.json()['session_id']
-        state = self.services.session_store.get(session_id)
+        state = self.services.session_store.get(session_id, owner=USER)
         self.assertEqual(state.history, original)
         await self.client.get(f'/session/{session_id}/context', params={'user_uuid': USER})
         await self.client.get('/history', params={'user_uuid': USER, 'character_name': 'Test', 'limit': 0})
@@ -484,7 +484,7 @@ class CompactionTests(unittest.IsolatedAsyncioTestCase):
         self.services.usage_tracker = tracker
         self.services.character_runtime.usage_tracker = tracker
         # Rebuild only the route closures after replacing the per-app tracker.
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(services=self.services)), base_url='http://test') as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(services=self.services)), base_url='http://test', headers=AUTH_A) as client:
             original = self.llm.create
             async def create(**kwargs):
                 result = await original(**kwargs)

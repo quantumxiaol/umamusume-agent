@@ -189,6 +189,24 @@ class TTSJobManagerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class JapaneseDialoguePreparerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_context_rotates_in_blocks_and_repeated_dubs_remain_bounded(self):
+        client = _TranslationClient()
+        preparer = JapaneseDialoguePreparer(client=client, model="test", base_url="https://example.test",
+                                             temperature=0.2, max_tokens=400, prefix_cache_enabled=True)
+        request = self.request()
+        events = [TTSContextEvent(event_id=str(i), content=f"event-{i:03d}") for i in range(120)]
+        for end in (64, 65, 66):
+            await preparer.prepare(request.model_copy(update={"context_events": events[:end]}))
+        full, rotated, appended = [call["messages"] for call in client.completions.calls]
+        self.assertEqual(rotated[0], full[0])
+        self.assertEqual(len(rotated), 19)  # system, 17 recent events, translation request
+        self.assertNotIn("event-000", str(rotated))
+        self.assertIn("event-064", str(rotated))
+        self.assertEqual(appended[:len(rotated)], rotated)
+        for _ in range(100):
+            await preparer.prepare(request.model_copy(update={"context_events": events[:66]}))
+        self.assertLessEqual(max(len(call["messages"]) for call in client.completions.calls), 192)
+
     @staticmethod
     def request(subtitle="哥哥，我们走吧。"):
         return TTSSubmitRequest(

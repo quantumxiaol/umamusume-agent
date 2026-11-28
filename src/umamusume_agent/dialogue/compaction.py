@@ -8,7 +8,7 @@ from .compaction_work import CompactionWork, logged_compaction
 from .memory import HistoryCheckpoint, memory_messages, prompt_digest, source_digest
 from .models import default_player_actor
 from .protocol import to_compact_context_message
-from .token_budget import estimate_tokens
+from .token_budget import estimate_tokens, estimate_tokens_from_bytes, message_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -33,17 +33,21 @@ def pending_messages(session, request) -> list[dict]:
 def split_source(messages, *, max_tokens: int, ratio: float) -> list[list[dict]]:
     """Split old source only; current user input and recent turns are untouched."""
     chunks, current = [], []
+    current_bytes = 0
+    # Character boundaries avoid corrupting UTF-8; leave room for role tags.
+    width = max(1, int((max_tokens - 64) / (4 * ratio)))
     for message in messages:
         content = message["content"]
-        # Character boundaries avoid corrupting UTF-8; leave room for role tags.
-        width = max(1, int((max_tokens - 64) / (4 * ratio)))
         fragments = [content[i:i + width] for i in range(0, len(content), width)] or [""]
         for fragment in fragments:
             part = {"role": message["role"], "content": fragment}
-            if current and estimate_tokens([*current, part], ratio) > max_tokens:
+            size = message_bytes([part])
+            if current and estimate_tokens_from_bytes(current_bytes + size, ratio) > max_tokens:
                 chunks.append(current)
                 current = []
+                current_bytes = 0
             current.append(part)
+            current_bytes += size
     if current:
         chunks.append(current)
     return chunks

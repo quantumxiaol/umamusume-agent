@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { DIALOGUE_INPUT_MODES } from '@/stores/chatStore';
 import { useDirectorStore } from '@/stores/directorStore';
 import MemoryCheckpoint from '@/components/MemoryCheckpoint.vue';
+import JobAudioButton from '@/components/JobAudioButton.vue';
 import { buildSceneMemoryTimeline } from '@/services/memoryTimeline';
 import { MAX_INPUT_CHARS, characterCount, inputBatchError } from '@/services/inputLimits';
 import { buildSceneMarkdown, downloadSceneMarkdown } from '@/services/sceneMarkdown';
@@ -46,7 +47,6 @@ const inputSizeError = computed(() => inputBatchError(inputContents.value));
 const inputRef = ref(null);
 const isComposing = ref(false);
 const characterFilter = ref('');
-const audioRefs = ref({});
 const exportNotice = ref('');
 watch(() => store.sessionId, () => { exportNotice.value = ''; });
 
@@ -137,10 +137,6 @@ const voiceStatusText = (event) => {
   return labels[event.voice?.status] || '';
 };
 
-const playVoice = (eventId) => {
-  audioRefs.value[eventId]?.play();
-};
-
 const regenerateReply = async (event) => {
   await store.regenerateReply(
     event,
@@ -221,7 +217,7 @@ onMounted(() => store.init(props.userUuid));
 
 <template>
   <div class="director-shell">
-    <template v-if="store.isRestoring">
+    <template v-if="store.isRestoring && !store.sessionId">
       <section class="director-restore-card">
         <p class="section-kicker">Director History</p>
         <h2>正在恢复上次场景…</h2>
@@ -408,6 +404,8 @@ onMounted(() => store.init(props.userUuid));
           </article>
         </div>
         <div v-else-if="!store.isHistoryLoading" class="history-empty">还没有可以恢复的导演场景。</div>
+        <button v-if="store.hasMoreHistory" type="button" class="history-refresh-button"
+          @click="store.showMoreHistory">显示更多场景</button>
       </section>
     </template>
 
@@ -426,7 +424,7 @@ onMounted(() => store.init(props.userUuid));
           <div class="history-actions">
             <button type="button" class="history-resume" :disabled="store.isLoading || !store.events.length" @click="exportScene(true)">复制 Markdown</button>
             <button type="button" class="history-resume" :disabled="store.isLoading || !store.events.length" @click="exportScene(false)">下载 Markdown</button>
-            <button type="button" class="reset-scene-button" :disabled="store.isLoading" @click="store.resetScene">结束场景</button>
+            <button type="button" class="reset-scene-button" :disabled="store.isLoading || store.isRestoring" @click="store.resetScene">结束场景</button>
           </div>
           <p v-if="exportNotice" role="status" class="cast-help">{{ exportNotice }}</p>
         </div>
@@ -465,7 +463,7 @@ onMounted(() => store.init(props.userUuid));
           </div>
           <p v-if="event.dialogue || event.content">{{ event.dialogue || event.content }}</p>
           <button
-            v-if="event.event_id === latestCharacterReplyId"
+            v-if="!store.archiveReadOnly && event.event_id === latestCharacterReplyId"
             type="button"
             class="regenerate-reply-button"
             :disabled="store.isLoading"
@@ -483,21 +481,13 @@ onMounted(() => store.init(props.userUuid));
             v-if="props.ttsEnabled && event.event_type === 'character_reply' && event.voice?.job_id"
             class="director-message-audio"
           >
-            <button
+            <JobAudioButton
               v-if="event.voice.status === 'ready'"
-              type="button"
-              :disabled="!event.voice.audio_url"
-              @click="playVoice(event.event_id)"
-            >
-              ▶ 播放日语配音
-            </button>
+              :key="event.voice.job_id"
+              :job-id="event.voice.job_id"
+              @error="store.error = $event"
+            />
             <span v-else>{{ voiceStatusText(event) }}</span>
-            <audio
-              v-if="event.voice.status === 'ready' && event.voice.audio_url"
-              :ref="(el) => (audioRefs[event.event_id] = el)"
-              :src="event.voice.audio_url"
-              preload="none"
-            ></audio>
           </div>
         </article>
         </template>
@@ -510,7 +500,14 @@ onMounted(() => store.init(props.userUuid));
         </div>
       </section>
 
-      <section class="director-composer">
+      <div v-if="store.archiveReadOnly" class="director-hint">
+        <p role="status">{{ store.cacheWarning }}</p>
+        <button v-if="!store.isRestoring" type="button" class="history-resume"
+          @click="resumeScene(store.sessionId)">重新连接</button>
+        <button v-if="store.archiveConflict" type="button" class="history-resume"
+          :disabled="store.isRestoring" @click="store.continueLocalCopy">按本机进度另存并继续</button>
+      </div>
+      <section v-else class="director-composer">
         <div class="director-mode-tabs">
           <button
             v-for="mode in inputModes"

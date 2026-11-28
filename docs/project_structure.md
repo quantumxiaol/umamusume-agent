@@ -143,5 +143,5 @@ characters/
 - `resources/`：项目文档和预览资源。
 
 浏览器中的对话和导演场景将原文及摘要存入 IndexedDB，作为 HF 临时容器之外的恢复副本；
-localStorage 保留浏览器身份、场景索引和偏好，旧历史缓存成功迁移后才移除。
+localStorage 保留浏览器身份、场景索引、偏好和已有旧缓存。新版将续写存入 IndexedDB，回退旧前端时仍可读取原存档。
 音频 Blob/Base64 不写入浏览器历史。

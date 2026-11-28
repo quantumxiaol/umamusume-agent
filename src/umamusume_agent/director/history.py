@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 import os
 import shutil
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from ..legacy_history import RESTORED_SCENES
 
 from .models import ActorInstance, SceneEvent, SceneTemplate
 from .timeline import SceneTimeline
@@ -65,15 +68,13 @@ def create_scene_history_path(
     return session_dir / "scene.jsonl"
 
 
-def iter_scene_history_files(history_dir: Path, *, user_uuid: str) -> list[Path]:
+def iter_scene_history_files(history_dir: Path, *, user_uuid: str, restored_only: bool = False) -> list[Path]:
     user_dir = (history_dir / user_uuid).resolve()
     if not user_dir.exists() or not user_dir.is_dir():
         return []
-    return sorted(
-        user_dir.glob("*/scene.jsonl"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
+    restored = user_dir / RESTORED_SCENES
+    return [path for directory in ((restored,) if restored_only else (user_dir, restored))
+            for path in sorted(directory.glob('*/scene.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True)]
 
 
 def load_scene_history(path: Path) -> LoadedSceneHistory:
@@ -159,19 +160,27 @@ def load_scene_history(path: Path) -> LoadedSceneHistory:
     )
 
 
-def find_scene_history(
+def matching_scene_histories(
     history_dir: Path,
     *,
     user_uuid: str,
     session_id: str,
-) -> LoadedSceneHistory:
-    for path in iter_scene_history_files(history_dir, user_uuid=user_uuid):
+    restored_only: bool = False,
+) -> Iterator[LoadedSceneHistory]:
+    for path in iter_scene_history_files(history_dir, user_uuid=user_uuid, restored_only=restored_only):
         try:
             history = load_scene_history(path)
         except InvalidSceneHistory:
             continue
         if history.session_id == session_id and history.user_uuid == user_uuid:
-            return history
+            yield history
+
+
+def find_scene_history(history_dir: Path, *, user_uuid: str, session_id: str, restored_only: bool = False) -> LoadedSceneHistory:
+    history = next(matching_scene_histories(history_dir, user_uuid=user_uuid, session_id=session_id,
+                                           restored_only=restored_only), None)
+    if history:
+        return history
     raise FileNotFoundError("导演场景历史不存在")
 
 

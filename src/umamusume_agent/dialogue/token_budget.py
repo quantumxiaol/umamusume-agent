@@ -10,8 +10,12 @@ def message_bytes(messages) -> int:
     return sum(len(str(message.get("content", "")).encode("utf-8")) + 12 for message in messages)
 
 
+def estimate_tokens_from_bytes(byte_count: int, ratio: float) -> int:
+    return math.ceil(byte_count * ratio) + 32
+
+
 def estimate_tokens(messages, ratio=0.5) -> int:
-    return math.ceil(message_bytes(messages) * ratio) + 32
+    return estimate_tokens_from_bytes(message_bytes(messages), ratio)
 
 
 def observe_prompt_tokens(value):

@@ -15,13 +15,10 @@ from umamusume_agent.character.model import CharacterConfig, VoiceConfig
 from umamusume_agent.server.app import create_app
 from umamusume_agent.server.services import build_services
 from umamusume_agent.tts import MCPToolError
-from tests.server_support import test_settings
+from tests.server_support import AUTH_A, AUTH_B, USER_A, USER_B, test_settings
 from tests.test_dialogue_routes import _FakeLlmClient, _FakeStreamChunk
 from tests.test_llm_usage import _response
 
-
-USER_A = "00000000-0000-4000-8000-000000000001"
-USER_B = "00000000-0000-4000-8000-000000000002"
 
 
 class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
@@ -47,13 +44,13 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
         )
         app = create_app(services=services)
         client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver", headers=AUTH_A,
         )
         self.addAsyncCleanup(client.aclose)
         return app, services, client
 
     async def load_session(self, client, user_uuid=USER_A):
-        response = await client.post("/load_character", json={
+        response = await client.post("/load_character", headers=AUTH_A if user_uuid == USER_A else AUTH_B, json={
             "character_name": "测试角色", "user_uuid": user_uuid,
         })
         self.assertEqual(response.status_code, 200, response.text)
@@ -87,13 +84,13 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(allowed.status_code, 200)
         preflight = await client.options("/chat", headers={
             "Origin": "https://username.github.io", "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "content-type,x-api-key",
+            "Access-Control-Request-Headers": "content-type,x-api-key,x-user-token",
         })
         self.assertEqual(preflight.status_code, 200)
         self.assertIn("access-control-allow-origin", preflight.headers)
-        self.assertEqual((await client.get("/audio", params={"path": ""})).status_code, 400)
+        self.assertEqual((await client.get("/audio", params={"character": "silent"})).status_code, 404)
         with patch.object(services.voice_service, "resolve_job_audio", AsyncMock(side_effect=MCPToolError("gone"))):
-            response = await client.get("/tts/jobs/missing/audio", params={"user_uuid": USER_A})
+            response = await client.get("/tts/jobs/missing/audio", headers={"X-API-Key": "secret"}, params={"user_uuid": USER_A})
         self.assertEqual(response.status_code, 404)
         self.assertEqual((await client.get("/tts/jobs/missing", params={"user_uuid": USER_A})).status_code, 401)
 
@@ -127,9 +124,9 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
         history = await client.get("/history", params={"user_uuid": USER_A, "limit": 0})
         self.assertEqual(history.json()["total_messages"], 2)
         self.assertEqual(history.json()["messages"][1]["action"], "她微笑。")
-        other = await client.get("/history", params={"user_uuid": USER_B, "limit": 0})
+        other = await client.get("/history", headers=AUTH_B, params={"user_uuid": USER_B, "limit": 0})
         self.assertEqual(other.json()["total_messages"], 0)
-        self.assertEqual(len((await client.get("/sessions")).json()), 2)
+        self.assertEqual([item["session_id"] for item in (await client.get("/sessions")).json()], [first["session_id"]])
         self.assertEqual((await client.delete(f"/session/{first['session_id']}")).status_code, 200)
         restored = await self.load_session(client)
         self.assertEqual(restored["restored_history_messages"], 2)
@@ -160,6 +157,75 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.history, [])
         self.assertEqual((await client.get("/history", params={"user_uuid": "bad"})).status_code, 400)
         self.assertEqual((await client.get("/history", params={"user_uuid": USER_A, "limit": -1})).status_code, 400)
+
+    async def test_public_key_and_known_ids_do_not_grant_dialogue_access(self):
+        app, services, owner = self.make_app(API_ACCESS_KEY="public")
+        owner.headers["X-API-Key"] = "public"
+        loaded = await self.load_session(owner)
+        session_id = loaded["session_id"]
+        session = services.session_store.sessions[session_id]
+        message = "只有 A 的浏览器可见"
+        session.add_message("user", message)
+        before = session.history_file.read_bytes()
+        touched = session.last_active_at
+        endpoints = [
+            ("GET", "/history", {"params": {"user_uuid": USER_A}}),
+            ("DELETE", "/history", {"params": {"user_uuid": USER_A, "character_name": self.character.name_en}}),
+            ("POST", "/load_character", {"json": {"user_uuid": USER_A, "character_name": self.character.name_zh}}),
+            ("GET", f"/session/{session_id}/context", {}),
+            ("DELETE", f"/session/{session_id}", {}),
+            ("POST", "/chat", {"json": {"session_id": session_id, "message": "hello"}}),
+            ("POST", "/chat_stream", {"json": {"session_id": session_id, "message": "hello"}}),
+            ("POST", "/history/import", {"json": {"session_id": session_id, "messages": []}}),
+            ("GET", "/usage/recent", {"params": {"user_uuid": USER_A}}),
+            ("GET", "/tts/jobs/job/audio", {"params": {"user_uuid": USER_A}}),
+            ("GET", "/tts/jobs/job", {"params": {"user_uuid": USER_A}}),
+            ("DELETE", "/tts/jobs/job", {"params": {"user_uuid": USER_A}}),
+        ]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                     headers={"X-API-Key": "public"}) as other:
+            self.assertEqual((await other.get("/sessions")).status_code, 401)
+            for headers, status in [({}, 401), (AUTH_B, 404)]:
+                for method, url, options in endpoints:
+                    with self.subTest(method=method, url=url, status=status):
+                        response = await other.request(method, url, headers=headers, **options)
+                        self.assertEqual(response.status_code, status, response.text)
+                        self.assertNotIn(message, response.text)
+            self.assertEqual((await other.get("/sessions", headers=AUTH_B)).json(), [])
+            self.assertEqual((await other.get("/history", headers=AUTH_B)).json()["messages"], [])
+        self.assertEqual(session.history_file.read_bytes(), before)
+        self.assertEqual(session.last_active_at, touched)
+        self.assertEqual((await owner.get("/history")).json()["messages"][0]["content"], message)
+        self.assertIn("no-store", (await owner.get("/history")).headers["cache-control"])
+        self.assertNotIn(str(self.root), str(loaded))
+        self.assertNotIn(str(self.root), (await owner.get("/sessions")).text)
+
+    async def test_legacy_uuid_only_archive_is_never_claimed_on_first_use(self):
+        _, services, client = self.make_app()
+        legacy = Path(services.settings.DIALOGUE_HISTORY_DIRECTORY) / USER_A / "old" / "history.jsonl"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(json.dumps({"event": "message", "role": "user", "content": "old private message",
+                                      "user_uuid": USER_A, "character_name_en": self.character.name_en}) + "\n")
+        self.assertEqual((await self.load_session(client))["restored_history_messages"], 0)
+        self.assertEqual((await client.get("/history")).json()["messages"], [])
+        await client.delete("/history", params={"character_name": self.character.name_en})
+        self.assertTrue(legacy.exists())
+
+    async def test_stage_owner_is_verified_before_a_turn(self):
+        _, services, client = self.make_app()
+        template = (await client.get("/director/templates")).json()["templates"][0]["template_id"]
+        create = {"template_id": template, "character_names": [self.character.name_zh], "user_uuid": USER_A}
+        response = await client.post("/stage/sessions", json=create)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((await client.post("/stage/sessions", headers=AUTH_B, json=create)).status_code, 404)
+        payload = {"session_id": response.json()["session_id"], "user_uuid": USER_B, "events": [{"content": "hi"}],
+                   "actor_bindings": [], "live_stage": {"schema_version": "live_stage.v1", "stage_id": "s",
+                                                       "scene_id": "test", "actors": [], "anchors": []}}
+        with patch.object(services.stage_scene_service, "execute_turn", AsyncMock()) as turn:
+            for claimed in (USER_A, USER_B):
+                response = await client.post("/stage/turn", headers=AUTH_B, json={**payload, "user_uuid": claimed})
+                self.assertEqual(response.status_code, 404)
+            turn.assert_not_awaited()
 
     async def test_history_character_recency_uses_normalized_timestamps(self):
         _, services, client = self.make_app()
@@ -199,7 +265,7 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[-1]["reason"], "server_shutdown")
 
     async def test_disabled_ttl_still_closes_sessions_at_shutdown(self):
-        app, services, client = self.make_app(DIALOGUE_SESSION_TTL_SECONDS=0)
+        app, services, client = self.make_app(DIALOGUE_SESSION_TTL_SECONDS=0, DIRECTOR_SESSION_TTL_SECONDS=0)
         async with app.router.lifespan_context(app):
             self.assertIsNone(app.state.session_cleanup_task)
             loaded = await self.load_session(client)
@@ -219,7 +285,7 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
                 finish_reason="stop",
             )
         a = await client.get("/usage/recent", params={"user_uuid": USER_A})
-        b = await client.get("/usage/recent", params={"user_uuid": USER_B})
+        b = await client.get("/usage/recent", headers=AUTH_B, params={"user_uuid": USER_B})
         self.assertEqual(a.json()["instance"]["request_count"], 1)
         self.assertEqual(b.json()["instance"]["request_count"], 0)
         self.assertEqual((await client.get("/usage/recent", params={"user_uuid": "bad"})).status_code, 400)
@@ -259,9 +325,9 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
             resolve.assert_awaited_once_with(job_id="job", user_uuid=USER_A)
             for method in (client.get, client.head):
                 response = await method("/audio", params={"path": str(audio_path)})
-                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.status_code, 422)
             forbidden = await client.get("/audio", params={"path": __file__})
-            self.assertEqual(forbidden.status_code, 403)
+            self.assertEqual(forbidden.status_code, 422)
         for method, target in [(client.get, "get_job"), (client.delete, "cancel_job")]:
             with patch.object(services.voice_service, target, AsyncMock(return_value={"state": "ready"})) as call:
                 response = await method("/tts/jobs/job", params={"user_uuid": USER_A})
@@ -272,6 +338,27 @@ class ServerApplicationTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(services.voice_service, target, AsyncMock(side_effect=MCPToolError("gone"))):
                 response = await method("/tts/jobs/job", params={"user_uuid": USER_A})
                 self.assertEqual(response.status_code, 404)
+
+    async def test_preview_and_private_playback_only_serve_their_own_recordings(self):
+        _, services, client = self.make_app(ENABLE_TTS=True)
+        voice = services.voice_service
+        self.character.character_dir = voice.characters_dir / "test"
+        self.character.character_dir.mkdir(parents=True)
+        self.character.voice_config = VoiceConfig(ref_audio_path="reference.wav")
+        (self.character.character_dir / "reference.wav").write_bytes(b"public reference")
+        preview = (await self.load_session(client))["voice_preview_url"]
+        self.assertNotIn(str(self.root), preview)
+        self.assertEqual((await client.get(preview)).content, b"public reference")
+        self.assertEqual((await client.head(preview)).status_code, 200)
+        private = voice.outputs_dir / "tts_jobs" / USER_A / "test-job.wav"
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b"private audio")
+        self.character.voice_config.ref_audio_path = str(private)
+        self.assertEqual((await client.get(preview)).status_code, 404)
+        # Even a stale path from the internal job service must be owner-scoped.
+        voice.client = SimpleNamespace(get_job=AsyncMock(return_value={"state": "ready", "audio_path": str(private)}))
+        self.assertEqual((await client.get("/tts/jobs/test-job/audio")).content, b"private audio")
+        self.assertEqual((await client.get("/tts/jobs/test-job/audio", headers=AUTH_B)).status_code, 404)
 
     async def test_upstream_errors_keep_http_and_sse_error_protocols(self):
         _, services, client = self.make_app()

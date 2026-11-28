@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..character import CharacterConfig, CharacterManager
+from ..legacy_history import RESTORED_DIALOGUES
 from .history_order import history_record_sort_key, parse_history_timestamp
 from .protocol import (
     normalize_actor_payload,
@@ -122,13 +123,15 @@ def extract_safe_name_from_session_dir(session_dir_name: str) -> str:
     return session_dir_name
 
 
-def iter_user_history_files(history_dir: Path, user_uuid: str) -> list[Path]:
+def iter_user_history_files(history_dir: Path, user_uuid: str, *, restored_only: bool = False) -> list[Path]:
     user_dir = history_dir / user_uuid
     if not user_dir.exists():
         return []
+    restored = user_dir / RESTORED_DIALOGUES
     files = [
         path
-        for path in user_dir.glob("*/history.jsonl")
+        for directory in ((restored,) if restored_only else (user_dir, restored))
+        for path in directory.glob("*/history.jsonl")
         if path.is_file()
     ]
     files.sort(key=lambda path: path.parent.name)
@@ -244,13 +247,15 @@ def collect_history_messages(
     *,
     character_name: Optional[str],
     character_manager: CharacterManager,
+    restored_only: bool = False,
 ) -> list[Dict[str, Any]]:
     query_tokens = name_tokens(
         resolve_character_query_names(character_name, character_manager)
     )
     messages: list[Dict[str, Any]] = []
 
-    for history_file in iter_user_history_files(history_dir, user_uuid):
+    files = iter_user_history_files(history_dir, user_uuid, restored_only=restored_only)
+    for history_file in files:
         try:
             file_messages, file_character_names = parse_history_file(
                 history_file
@@ -267,7 +272,7 @@ def collect_history_messages(
         messages.extend(file_messages)
 
     messages.sort(key=history_record_sort_key)
-    return _apply_history_resets(history_dir, user_uuid, messages)
+    return _apply_history_resets(files, messages)
 
 
 def normalize_import_messages(raw_messages: list[Any]) -> list[Dict[str, Any]]:
@@ -354,11 +359,11 @@ def normalize_import_messages(raw_messages: list[Any]) -> list[Dict[str, Any]]:
     return messages
 
 
-def _apply_history_resets(history_dir, user_uuid, messages):
+def _apply_history_resets(files, messages):
     # A replacement import is an authoritative conversation revision, not an
     # additional copy to concatenate with older HTTP sessions.
     resets = {}
-    for path in iter_user_history_files(history_dir, user_uuid):
+    for path in files:
         for record in _read_events(path):
             if ((record.get("event") == "history_import" and record.get("replace_current"))
                     or record.get("event") == "history_cleared"):
@@ -393,13 +398,26 @@ def _read_events(path):
         logger.exception("Failed to read history: %s", path)
 
 
+def has_recorded_dialogue(history_dir, user_uuid, character) -> bool:
+    """Do not restore a stale browser backup over a turn, import or explicit clear."""
+    expected = name_tokens([character.name_en, character.name_zh, character.name_jp])
+    for path in iter_user_history_files(history_dir, user_uuid):
+        fallback = extract_safe_name_from_session_dir(path.parent.name)
+        for record in _read_events(path):
+            if record.get('event') in {'message', 'history_cleared', 'history_import'}:
+                if expected & name_tokens(extract_character_names_from_record(record) or [fallback]):
+                    return True
+    return False
+
+
 def load_persistent_history(
     history_dir: Path, user_uuid: str, character: CharacterConfig,
     *, history_max_messages: int,
 ) -> list[Dict[str, str]]:
     expected = character.name_en or character.name_zh
     records = []
-    for path in iter_user_history_files(history_dir, user_uuid):
+    files = iter_user_history_files(history_dir, user_uuid)
+    for path in files:
         try:
             messages, names = parse_history_file(path)
         except Exception:
@@ -408,17 +426,17 @@ def load_persistent_history(
         if name_tokens([expected]) & name_tokens(list(names)):
             records.extend(messages)
     records.sort(key=history_record_sort_key)
-    records = _apply_history_resets(history_dir, user_uuid, records)
+    records = _apply_history_resets(files, records)
     messages = [to_compact_context_message(record) for record in records]
     return messages[-history_max_messages:] if history_max_messages > 0 else messages
 
 
-def load_history_memory(history_dir, session):
+def load_history_memory(history_dir, session, *, restored_only=False):
     from .memory import HistoryCheckpoint, checkpoint_matches, validated_checkpoints
 
     expected = session.character.name_en or session.character.name_zh
     candidates = []
-    for path in iter_user_history_files(history_dir, session.user_uuid):
+    for path in iter_user_history_files(history_dir, session.user_uuid, restored_only=restored_only):
         candidates.extend(record for record in _read_events(path)
                           if record.get("event") == "context_checkpoint"
                           and record.get("character_name_en") == expected)

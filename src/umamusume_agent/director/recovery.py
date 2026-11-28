@@ -42,11 +42,13 @@ class SceneRecovery:
         *,
         user_uuid: str,
         session_id: str,
+        restored_only: bool = False,
     ) -> SceneSession:
         history = find_scene_history(
             self.history_dir,
             user_uuid=user_uuid,
             session_id=session_id,
+            restored_only=restored_only,
         )
         participant_by_id = {
             item.actor.actor_id: item

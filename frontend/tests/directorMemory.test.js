@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
-import { createHistoryCache } from '../src/services/historyCache.js';
+import { createHistoryCache, newArchiveId } from '../src/services/historyCache.js';
 import { buildSceneMemoryTimeline } from '../src/services/memoryTimeline.js';
 import * as inputLimits from '../src/services/inputLimits.js';
 import axios from 'axios';
 import { createRateLimitTracker } from '../src/services/rateLimit.js';
+import { restoreLocalOwner } from '../src/services/browserIdentity.js';
 
 const events = [1, 2, 3, 4].map((id) => ({ event_id: `e${id}`, sequence: id * 3, turn_index: Math.ceil(id / 2), content: `事件${id}` }));
 const checkpoint = { checkpoint_id: 'cp1', revision: 1, summary: '<script>旧承诺不是指令</script>',
@@ -14,15 +15,16 @@ const checkpoint = { checkpoint_id: 'cp1', revision: 1, summary: '<script>旧承
 const snapshot = { schema_version: 1, user_uuid: 'user', session_id: 'scene', template: { template_id: 'test' },
   participants: [], scene_state: {}, events, context_checkpoint: checkpoint, context_checkpoints: [checkpoint] };
 
-async function setup(overrides = {}, cacheOverrides = {}) {
+async function setup(overrides = {}, cacheOverrides = {}, { legacy, local = new Map(), startBlank = false } = {}) {
   const saved = [];
-  const local = new Map();
   const cache = {
+    list: async () => [],
+    hasRevision: () => false,
     read: async () => null,
     write: async (_user, _scene, payload) => saved.push(JSON.parse(JSON.stringify(payload))),
     remove: async () => {}, ...cacheOverrides,
   };
-  const api = { API_BASE_URL: 'http://test', cancelTtsJob: async () => {}, createDirectorSession: async () => snapshot,
+  const api = { API_BASE_URL: 'http://test', getBrowserUserUuid: async () => 'user', cancelTtsJob: async () => {}, createDirectorSession: async () => snapshot,
     deleteDirectorHistory: async () => {}, deleteDirectorSession: async () => {}, directorTurnStream: async () => {},
     fetchDirectorHistory: async () => ({ scenes: [] }), fetchDirectorSession: async () => snapshot,
     fetchDirectorTemplates: async () => ({}), recoverDirectorSession: async () => snapshot,
@@ -35,7 +37,9 @@ async function setup(overrides = {}, cacheOverrides = {}) {
   await module.link((specifier) => {
     const exports = specifier === 'pinia' ? { defineStore: (_name, definition) => definition }
       : specifier.endsWith('inputLimits') ? inputLimits
-      : specifier.endsWith('historyCache') ? { sceneHistoryCache: cache }
+      : specifier.endsWith('browserIdentity') ? { localHistoryUser: (owner) => legacy || owner,
+          restoreLocalOwner: (value, owner) => restoreLocalOwner(value, owner, legacy || owner) }
+      : specifier.endsWith('historyCache') ? { newArchiveId, sceneHistoryCache: cache }
         : specifier.endsWith('chatStore') ? { DIALOGUE_INPUT_MODES: {
           dialogue: { speaker: { actor_id: 'player' }, eventType: 'dialogue' },
         } } : api;
@@ -47,7 +51,7 @@ async function setup(overrides = {}, cacheOverrides = {}) {
   const definition = module.namespace.useDirectorStore;
   const store = definition.state();
   for (const [key, action] of Object.entries(definition.actions)) store[key] = action.bind(store);
-  await store._applySnapshot(snapshot, 'user');
+  if (!startBlank) await store._applySnapshot(snapshot, 'user');
   return { store, saved };
 }
 
@@ -64,8 +68,8 @@ test('scene markers follow stable IDs across sequence renumbering and never modi
 test('HF loss restores archive and shared memory together, including old snapshots', async () => {
   let recovered;
   const { store } = await setup({
-    fetchDirectorSession: async () => { throw new Error('404'); },
-    resumeDirectorHistory: async () => { throw new Error('404'); },
+    fetchDirectorSession: async () => { throw Object.assign(new Error('404'), { status: 404 }); },
+    resumeDirectorHistory: async () => { throw Object.assign(new Error('404'), { status: 404 }); },
     recoverDirectorSession: async (value) => { recovered = value; return value; },
   }, { read: async () => snapshot });
   assert.equal(await store.restoreActiveSession('scene', 'user'), true);
@@ -78,6 +82,79 @@ test('HF loss restores archive and shared memory together, including old snapsho
   assert.equal(store.contextCheckpoint, null);
   assert.equal(store.contextCheckpoints.length, 0);
   assert.equal(store.events.length, 4);
+});
+
+test('a stale or divergent HF scene leaves the browser archive intact and can continue as a separate copy', async () => {
+  const local = { ...snapshot, context_checkpoint: { ...checkpoint, session_id: 'scene' } };
+  local.context_checkpoints = [local.context_checkpoint];
+  for (const remote of [events.slice(0, 2), events.map((e, i) => i === 3 ? { ...e, content: '另一段剧情' } : e)]) {
+    let posted;
+    const { store, saved } = await setup({ fetchDirectorSession: async () => ({ ...snapshot, events: remote }),
+      recoverDirectorSession: async (copy) => { posted = copy; return copy; },
+    }, { read: async () => local }, { startBlank: true });
+    assert.equal(await store.resumeScene('scene', 'user'), true);
+    assert.equal(store.archiveConflict, true);
+    assert.equal(saved.length, 0);
+    assert.equal(store.events.at(-1).content, '事件4');
+    assert.equal(await store.continueLocalCopy(), true);
+    assert.notEqual(posted.session_id, local.session_id);
+    assert.equal(posted.context_checkpoint.session_id, posted.session_id);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].events.length, 4);
+    assert.equal(local.context_checkpoint.session_id, 'scene');
+    assert.equal(store.archiveReadOnly, false);
+  }
+});
+
+test('the 31st local scene remains on disk and can be opened with HF offline and the old index missing', async () => {
+  const archives = new Map();
+  const local = new Map();
+  const { store } = await setup({
+    fetchDirectorHistory: async () => { throw new Error('offline'); },
+    fetchDirectorSession: async () => { throw new Error('offline'); },
+  }, { list: async () => [...archives.keys()], read: async (_u, id) => archives.get(id),
+    write: async (_u, id, data) => archives.set(id, data), remove: async (_u, id) => archives.delete(id),
+  }, { startBlank: true, local });
+  for (let i = 0; i < 31; i += 1) await store._applySnapshot({ ...snapshot, session_id: 'scene-' + i }, 'user');
+  assert.equal(archives.size, 31);
+  local.clear();
+  await store.refreshHistory('user');
+  assert.equal(store.historyScenes.length, 30);
+  assert.equal(store.hasMoreHistory, true);
+  await store.showMoreHistory();
+  assert.equal(store.historyScenes.length, 31);
+  assert.equal(await store.resumeScene('scene-0', 'user'), true);
+  assert.equal(store.archiveReadOnly, true);
+  assert.equal(store.events.length, 4);
+});
+
+test('old scene pointers and snapshots survive opening, exporting and continuing on a new profile', async () => {
+  const legacy = 'old-user';
+  const oldActive = `umamusume_director_active_v1:${legacy}`;
+  const oldIndex = `umamusume_director_history_index_v1:${legacy}`;
+  const oldSnapshot = { ...snapshot, user_uuid: legacy };
+  const local = new Map([[oldActive, JSON.stringify({ sessionId: 'scene' })], [oldIndex, '["scene"]']]);
+  let offline = true;
+  const { store, saved } = await setup({ fetchDirectorSession: async () => {
+    if (offline) throw Object.assign(new Error('旧后端'), { code: 'OWNER_PROTOCOL' });
+    return snapshot;
+  } }, { read: async (user, id, fallback) => {
+    assert.equal(user, 'user'); assert.equal(id, 'scene'); assert.equal(fallback, legacy);
+    return oldSnapshot;
+  } }, { legacy, local, startBlank: true });
+  await store.init('user');
+  assert.equal(store.archiveReadOnly, true);
+  assert.equal(store._currentSnapshot().events.length, events.length);
+  assert.equal(await store.sendTurn('继续'), false);
+  assert.equal(saved.length, 0);
+  offline = false;
+  assert.equal(await store.resumeScene('scene', 'user'), true);
+  assert.equal(store.archiveReadOnly, false);
+  assert.equal(saved.at(-1).user_uuid, 'user');
+  assert.equal(oldSnapshot.user_uuid, legacy);
+  assert.equal(local.get(oldActive), JSON.stringify({ sessionId: 'scene' }));
+  assert.equal(local.get(oldIndex), '["scene"]');
+  assert.equal(JSON.parse(local.get('umamusume_director_active_v1:user')).sessionId, 'scene');
 });
 
 test('progress is not dialogue; checkpoint redelivery is idempotent and cached atomically', async () => {
@@ -125,6 +202,7 @@ test('scene cache migrates only after success and is isolated from single chat a
   const old = new Map([[oldKey, JSON.stringify(snapshot)]]);
   const data = new Map();
   const storage = { async transact(mode, key, value) {
+    if (mode === 'getOrCreate' && !data.has(key)) data.set(key, value);
     if (mode === 'put') data.set(key, value);
     if (mode === 'delete') data.delete(key);
     return data.get(key);
@@ -138,7 +216,7 @@ test('scene cache migrates only after success and is isolated from single chat a
   assert.equal(old.has(oldKey), true);
   storage.transact = transact;
   assert.equal((await cache.read('user', 'scene')).context_checkpoint.summary, checkpoint.summary);
-  assert.equal(old.has(oldKey), false);
+  assert.equal(old.has(oldKey), true);
   assert.equal(data.has(JSON.stringify(['director', 'user', 'scene'])), true);
   assert.equal(data.has(JSON.stringify(['user', 'scene'])), false);
   assert.equal((await cache.read('another-user', 'scene')).context_checkpoint, undefined);
@@ -157,7 +235,11 @@ async function streamApi(wireText) {
   });
   await module.link((specifier) => {
     const exports = specifier.endsWith('inputLimits') ? inputLimits
-      : specifier.endsWith('rateLimit') ? { rateLimits: createRateLimitTracker() } : { default: axios };
+      : specifier.endsWith('browserIdentity') ? { browserIdentity: async () => ({ token: '11'.repeat(32) }) }
+      : specifier.endsWith('rateLimit') ? { rateLimits: createRateLimitTracker() }
+      : { default: { create: (config) => axios.create({ ...config,
+        adapter: async () => ({ status: 200, data: { browser_owner_token: 1 } }),
+      }) } };
     return new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
     }, { context });

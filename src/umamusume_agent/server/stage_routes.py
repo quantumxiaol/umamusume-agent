@@ -2,28 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import MutableMapping
-from datetime import datetime
 from typing import Any
-from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
 from openai import APIConnectionError, APITimeoutError, APIStatusError
 
 from ..director.service import DirectorService
-from ..director.session import SceneSession
 from ..llm_usage import DeepSeekUsageTracker
 from ..stage.models import CreateStageSessionRequest, StageTurnRequest
 from ..stage.service import StageSceneService
-
-
-def _normalize_user_uuid(value: str | None) -> str:
-    if not value:
-        return str(uuid4())
-    try:
-        return str(UUID(value))
-    except (TypeError, ValueError, AttributeError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid user_uuid") from exc
+from .identity import Owner, check_owner
+from .sessions import SceneSessions, live_scene
 
 
 def _translate_exception(exc: Exception) -> HTTPException:
@@ -43,34 +32,12 @@ def create_stage_router(
     *,
     director_service: DirectorService,
     stage_service: StageSceneService,
-    sessions: MutableMapping[str, SceneSession],
+    sessions: SceneSessions,
     session_ttl_seconds: int,
     max_stage_actions: int,
     usage_tracker: DeepSeekUsageTracker | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/stage", tags=["stage"])
-    ttl_seconds = max(0, session_ttl_seconds)
-
-    def cleanup_sessions() -> None:
-        if ttl_seconds <= 0:
-            return
-        now = datetime.now()
-        expired = [
-            session_id
-            for session_id, session in sessions.items()
-            if (now - session.last_active_at).total_seconds() > ttl_seconds
-        ]
-        for session_id in expired:
-            sessions.pop(session_id, None)
-
-    def get_session(session_id: str, user_uuid: str) -> SceneSession:
-        cleanup_sessions()
-        session = sessions.get(session_id)
-        normalized_user_uuid = _normalize_user_uuid(user_uuid)
-        if session is None or session.user_uuid != normalized_user_uuid:
-            raise HTTPException(status_code=404, detail="舞台会话不存在")
-        session.touch()
-        return session
 
     @router.get("/capabilities")
     async def stage_capabilities() -> dict[str, Any]:
@@ -96,11 +63,12 @@ def create_stage_router(
     @router.post("/sessions")
     async def create_session(
         request: CreateStageSessionRequest,
+        owner: Owner,
     ) -> dict[str, Any]:
-        cleanup_sessions()
+        check_owner(owner, request.user_uuid)
         try:
             session = await director_service.create_session(
-                user_uuid=_normalize_user_uuid(request.user_uuid),
+                user_uuid=owner,
                 template_id=request.template_id,
                 custom_scene=request.custom_scene,
                 character_names=request.character_names,
@@ -110,20 +78,23 @@ def create_stage_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        sessions[session.session_id] = session
+        sessions[owner, session.session_id] = session
         return {
             "schema_version": "agent_stage_session.v1",
             **session.public_snapshot(),
         }
 
     @router.post("/turn")
-    async def stage_turn(request: StageTurnRequest) -> dict[str, Any]:
+    async def stage_turn(request: StageTurnRequest, owner: Owner) -> dict[str, Any]:
         if request.generate_voice:
             raise HTTPException(
                 status_code=400,
                 detail="舞台 API 当前只返回文本；请使用现有语音接口生成语音",
             )
-        session = get_session(request.session_id, request.user_uuid)
+        check_owner(owner, request.user_uuid)
+        session = live_scene(sessions, owner, request.session_id, session_ttl_seconds)
+        if session is None:
+            raise HTTPException(status_code=404, detail="舞台会话不存在")
         try:
             if usage_tracker is None:
                 result = await stage_service.execute_turn(

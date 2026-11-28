@@ -19,12 +19,13 @@ from ..dialogue.models import (
 from ..dialogue.runtime import CharacterRuntime
 from ..dialogue.token_budget import capture_prompt_usage, calibrate
 from ..llm_diagnostics import llm_request_scope
+from ..legacy_history import RESTORED_SCENES
 from .context import CharacterSceneContextBuilder, DirectorContextBuilder
 from .history import (
     InvalidSceneHistory,
     create_scene_history_path,
     delete_scene_history,
-    find_scene_history,
+    matching_scene_histories,
     iter_scene_history_files,
     load_scene_history,
     scene_history_summary,
@@ -257,22 +258,26 @@ class DirectorService:
         )
 
     def list_history(self, *, user_uuid: str, limit: int = 50) -> list[dict]:
-        summaries = []
+        summaries = {}
+        has_legacy = (self.history_dir / user_uuid / RESTORED_SCENES).is_dir()
         for path in iter_scene_history_files(self.history_dir, user_uuid=user_uuid):
             try:
                 history = load_scene_history(path)
             except InvalidSceneHistory:
                 continue
-            if history.user_uuid != user_uuid:
+            if history.user_uuid != user_uuid or history.session_id in summaries:
                 continue
-            summaries.append(scene_history_summary(history))
-            if limit > 0 and len(summaries) >= limit:
+            summaries[history.session_id] = scene_history_summary(history)
+            if not has_legacy and limit > 0 and len(summaries) >= limit:
                 break
-        return summaries
+        result = list(summaries.values())
+        if has_legacy:
+            result.sort(key=lambda item: item['updated_at'], reverse=True)
+        return result[:limit] if limit > 0 else result
 
-    async def restore_session(self, *, user_uuid: str, session_id: str) -> SceneSession:
+    async def restore_session(self, *, user_uuid: str, session_id: str, restored_only: bool = False) -> SceneSession:
         return await self.recovery.restore_session(
-            user_uuid=user_uuid, session_id=session_id,
+            user_uuid=user_uuid, session_id=session_id, restored_only=restored_only,
         )
 
     async def recover_browser_snapshot(
@@ -283,12 +288,11 @@ class DirectorService:
         )
 
     def delete_history(self, *, user_uuid: str, session_id: str) -> None:
-        history = find_scene_history(
-            self.history_dir,
-            user_uuid=user_uuid,
-            session_id=session_id,
-        )
-        delete_scene_history(history, history_dir=self.history_dir)
+        matches = list(matching_scene_histories(self.history_dir, user_uuid=user_uuid, session_id=session_id))
+        if not matches:
+            raise FileNotFoundError('导演场景历史不存在')
+        for history in matches:
+            delete_scene_history(history, history_dir=self.history_dir)
 
     @staticmethod
     def _narrator_actor() -> ActorRef:

@@ -5,11 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import MutableMapping
 from contextlib import nullcontext
-from datetime import datetime
 from typing import Any
-from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -23,7 +20,10 @@ from ..director.session import SceneSession
 from ..director.memory import memory_payload
 from ..llm_usage import DeepSeekUsageTracker
 from ..input_limits import validate_input_batch
+from ..tts.models import tts_context_start
 from .dialogue_turns import progress_events
+from .identity import Owner, check_owner
+from .sessions import SceneSessions, live_scene
 
 logger = logging.getLogger(__name__)
 
@@ -62,15 +62,6 @@ class DirectorRegenerateRequest(BaseModel):
     generate_voice: bool = False
 
 
-def _normalize_user_uuid(value: str | None) -> str:
-    if not value:
-        return str(uuid4())
-    try:
-        return str(UUID(value))
-    except (TypeError, ValueError, AttributeError) as exc:
-        raise HTTPException(status_code=400, detail="Invalid user_uuid") from exc
-
-
 def _translate_exception(exc: Exception) -> HTTPException:
     if isinstance(exc, APITimeoutError):
         return HTTPException(status_code=504, detail="导演模式上游模型请求超时")
@@ -87,7 +78,7 @@ def _translate_exception(exc: Exception) -> HTTPException:
 def create_director_router(
     *,
     service: DirectorService,
-    sessions: MutableMapping[str, SceneSession],
+    sessions: SceneSessions,
     session_ttl_seconds: int,
     voice_service: Any | None = None,
     enable_tts: bool = False,
@@ -96,25 +87,10 @@ def create_director_router(
     router = APIRouter(prefix="/director", tags=["director"])
     ttl_seconds = max(0, session_ttl_seconds)
 
-    def cleanup_sessions() -> None:
-        if ttl_seconds <= 0:
-            return
-        now = datetime.now()
-        expired = [
-            session_id
-            for session_id, session in sessions.items()
-            if (now - session.last_active_at).total_seconds() > ttl_seconds
-        ]
-        for session_id in expired:
-            sessions.pop(session_id, None)
-
     def get_session(session_id: str, user_uuid: str) -> SceneSession:
-        cleanup_sessions()
-        session = sessions.get(session_id)
-        normalized_user_uuid = _normalize_user_uuid(user_uuid)
-        if session is None or session.user_uuid != normalized_user_uuid:
+        session = live_scene(sessions, user_uuid, session_id, ttl_seconds)
+        if session is None:
             raise HTTPException(status_code=404, detail="导演场景会话不存在")
-        session.touch()
         return session
 
     def tts_context_events(
@@ -122,6 +98,7 @@ def create_director_router(
         *,
         before_sequence: int,
     ) -> list[dict[str, Any]]:
+        end = before_sequence - 1  # SceneTimeline numbers events from one.
         return [
             {
                 "event_id": event.event_id,
@@ -137,8 +114,8 @@ def create_director_router(
                 "action": event.action,
                 "dialogue": event.dialogue,
             }
-            for event in session.timeline.public_events()
-            if event.sequence < before_sequence
+            for event in session.timeline.events[tts_context_start(end):end]
+            if not event.hidden and event.visible_to == "all"
         ]
 
     def tts_cast(session: SceneSession) -> list[dict[str, Any]]:
@@ -206,13 +183,12 @@ def create_director_router(
 
     @router.get("/history")
     async def list_director_history(
-        user_uuid: str,
+        owner: Owner,
         limit: int = 50,
     ) -> dict[str, Any]:
-        normalized_user_uuid = _normalize_user_uuid(user_uuid)
         return {
             "scenes": service.list_history(
-                user_uuid=normalized_user_uuid,
+                user_uuid=owner,
                 limit=min(100, max(1, limit)),
             )
         }
@@ -221,18 +197,15 @@ def create_director_router(
     async def resume_director_history(
         session_id: str,
         request: DirectorHistoryRequest,
+        owner: Owner,
     ) -> dict[str, Any]:
-        cleanup_sessions()
-        user_uuid = _normalize_user_uuid(request.user_uuid)
-        live_session = sessions.get(session_id)
+        check_owner(owner, request.user_uuid)
+        live_session = live_scene(sessions, owner, session_id, ttl_seconds)
         if live_session is not None:
-            if live_session.user_uuid != user_uuid:
-                raise HTTPException(status_code=404, detail="导演场景历史不存在")
-            live_session.touch()
             return live_session.public_snapshot()
         try:
             session = await service.restore_session(
-                user_uuid=user_uuid,
+                user_uuid=owner,
                 session_id=session_id,
             )
         except FileNotFoundError as exc:
@@ -240,35 +213,45 @@ def create_director_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         session.touch()
-        sessions[session.session_id] = session
+        sessions[owner, session.session_id] = session
         return session.public_snapshot()
+
+    @router.get('/history/{session_id}/restored')
+    async def read_restored_scene(session_id: str, owner: Owner) -> dict[str, Any]:
+        try:
+            scene = await service.restore_session(user_uuid=owner, session_id=session_id, restored_only=True)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail='升级前的场景副本不存在') from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return scene.public_snapshot()
 
     @router.delete("/history/{session_id}")
     async def delete_director_history(
         session_id: str,
-        user_uuid: str,
+        owner: Owner,
     ) -> dict[str, Any]:
-        normalized_user_uuid = _normalize_user_uuid(user_uuid)
         try:
             service.delete_history(
-                user_uuid=normalized_user_uuid,
+                user_uuid=owner,
                 session_id=session_id,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        sessions.pop(session_id, None)
+        sessions.pop((owner, session_id), None)
         return {"status": "deleted", "session_id": session_id}
 
     @router.post("/sessions")
     async def create_session(
         request: CreateDirectorSessionRequest,
+        owner: Owner,
     ) -> dict[str, Any]:
-        cleanup_sessions()
+        check_owner(owner, request.user_uuid)
         try:
             session = await service.create_session(
-                user_uuid=_normalize_user_uuid(request.user_uuid),
+                user_uuid=owner,
                 template_id=request.template_id,
                 character_names=request.character_names,
                 custom_scene=request.custom_scene,
@@ -278,53 +261,52 @@ def create_director_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        sessions[session.session_id] = session
+        sessions[owner, session.session_id] = session
         return session.public_snapshot()
 
     @router.post("/sessions/recover")
     async def recover_scene_session(
         request: DirectorRecoveryRequest,
+        owner: Owner,
     ) -> dict[str, Any]:
-        cleanup_sessions()
-        user_uuid = _normalize_user_uuid(request.user_uuid)
-        live_session = sessions.get(request.snapshot.session_id)
+        check_owner(owner, request.user_uuid)
+        check_owner(owner, request.snapshot.user_uuid)
+        live_session = live_scene(sessions, owner, request.snapshot.session_id, ttl_seconds)
         if live_session is not None:
-            if live_session.user_uuid != user_uuid:
-                raise HTTPException(status_code=404, detail="导演场景会话不存在")
-            live_session.touch()
             return live_session.public_snapshot()
         try:
-            session = await service.recover_browser_snapshot(
-                user_uuid=user_uuid,
-                snapshot=request.snapshot,
-            )
+            # Another tab or an administrator may already have restored a newer
+            # copy between the browser's history lookup and its recovery POST.
+            try:
+                session = await service.restore_session(user_uuid=owner, session_id=request.snapshot.session_id)
+            except FileNotFoundError:
+                session = await service.recover_browser_snapshot(user_uuid=owner, snapshot=request.snapshot)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        sessions[session.session_id] = session
+        sessions[owner, session.session_id] = session
         return session.public_snapshot()
 
     @router.get("/sessions/{session_id}")
     async def get_scene_session(
         session_id: str,
-        user_uuid: str,
+        owner: Owner,
     ) -> dict[str, Any]:
-        return get_session(session_id, user_uuid).public_snapshot()
+        return get_session(session_id, owner).public_snapshot()
 
     @router.delete("/sessions/{session_id}")
     async def delete_scene_session(
         session_id: str,
-        user_uuid: str,
+        owner: Owner,
     ) -> dict[str, Any]:
-        session = get_session(session_id, user_uuid)
-        if sessions.pop(session.session_id, None) is None:
-            raise HTTPException(status_code=404, detail="导演场景会话不存在")
+        session = get_session(session_id, owner)
+        sessions.pop((owner, session.session_id))
         return {"status": "deleted", "session_id": session_id}
 
     @router.post("/turn")
-    async def director_turn(request: DirectorTurnRequest) -> dict[str, Any]:
-        session = get_session(request.session_id, request.user_uuid)
+    async def director_turn(request: DirectorTurnRequest, owner: Owner) -> dict[str, Any]:
+        session = get_session(request.session_id, check_owner(owner, request.user_uuid))
         try:
             if usage_tracker is None:
                 events = await service.execute_turn(session, request.events)
@@ -362,8 +344,9 @@ def create_director_router(
         session_id: str,
         event_id: str,
         request: DirectorRegenerateRequest,
+        owner: Owner,
     ) -> dict[str, Any]:
-        session = get_session(session_id, request.user_uuid)
+        session = get_session(session_id, check_owner(owner, request.user_uuid))
         try:
             if usage_tracker is None:
                 event = await service.regenerate_reply(
@@ -397,8 +380,9 @@ def create_director_router(
     @router.post("/turn_stream")
     async def director_turn_stream(
         request: DirectorTurnRequest,
+        owner: Owner,
     ) -> StreamingResponse:
-        session = get_session(request.session_id, request.user_uuid)
+        session = get_session(request.session_id, check_owner(owner, request.user_uuid))
 
         async def event_generator():
             try:

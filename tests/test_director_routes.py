@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 
 import httpx
+
+from tests.server_support import AUTH_A, AUTH_B, USER_A, USER_B
 from fastapi import FastAPI
 
 from umamusume_agent.dialogue.protocol import StructuredReply
@@ -69,7 +71,7 @@ class DirectorRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
-            base_url="http://testserver",
+            base_url="http://testserver", headers=AUTH_A,
         )
 
     async def asyncTearDown(self):
@@ -82,7 +84,7 @@ class DirectorRouteTests(unittest.IsolatedAsyncioTestCase):
             json={
                 "template_id": "test_scene",
                 "character_names": ["角色A", "角色B"],
-                "user_uuid": "00000000-0000-4000-8000-000000000001",
+                "user_uuid": USER_A,
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -279,7 +281,7 @@ class DirectorRouteTests(unittest.IsolatedAsyncioTestCase):
                 },
                 "story_outline": "聊到下一场比赛，但不强制进度。",
                 "character_names": ["角色A", "角色B"],
-                "user_uuid": "00000000-0000-4000-8000-000000000001",
+                "user_uuid": USER_A,
             },
         )
 
@@ -349,21 +351,21 @@ class DirectorRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resume_response.status_code, 200)
         self.assertEqual(resume_response.json()["turn_index"], 1)
-        self.assertIn(created["session_id"], self.sessions)
+        self.assertIn((USER_A, created["session_id"]), self.sessions)
 
         wrong_user_delete = await self.client.delete(
             f"/director/history/{created['session_id']}",
             params={"user_uuid": "00000000-0000-4000-8000-000000000099"},
         )
         self.assertEqual(wrong_user_delete.status_code, 404)
-        self.assertIn(created["session_id"], self.sessions)
+        self.assertIn((USER_A, created["session_id"]), self.sessions)
 
         delete_response = await self.client.delete(
             f"/director/history/{created['session_id']}",
             params={"user_uuid": created["user_uuid"]},
         )
         self.assertEqual(delete_response.status_code, 200)
-        self.assertNotIn(created["session_id"], self.sessions)
+        self.assertNotIn((USER_A, created["session_id"]), self.sessions)
         history_response = await self.client.get(
             "/director/history",
             params={"user_uuid": created["user_uuid"]},
@@ -460,6 +462,22 @@ class DirectorRouteTests(unittest.IsolatedAsyncioTestCase):
             json={"user_uuid": wrong_user, "snapshot": snapshot},
         )
         self.assertEqual(recover_response.status_code, 404)
+
+    async def test_recovered_ids_and_deletion_are_namespaced_by_credential(self):
+        scene = await self._create_session()
+        scene_id = scene["session_id"]
+        self.assertEqual((await self.client.get(f"/director/sessions/{scene_id}", headers=AUTH_B)).status_code, 404)
+        self.assertEqual((await self.client.post(f"/director/history/{scene_id}/resume", headers=AUTH_B,
+                                                 json={"user_uuid": USER_A})).status_code, 404)
+        self.assertEqual((await self.client.get("/director/history", headers=AUTH_B)).json()["scenes"], [])
+        copy_for_b = {**scene, "user_uuid": USER_B, "story_outline": "B 的本地副本"}
+        restored = await self.client.post("/director/sessions/recover", headers=AUTH_B,
+                                         json={"user_uuid": USER_B, "snapshot": copy_for_b})
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(restored.json()["story_outline"], copy_for_b["story_outline"])
+        self.assertEqual((await self.client.delete(f"/director/history/{scene_id}", headers=AUTH_B)).status_code, 200)
+        other = await self.client.get(f"/director/sessions/{scene_id}")
+        self.assertEqual(other.json()["story_outline"], scene["story_outline"])
 
 
 if __name__ == "__main__":

@@ -181,6 +181,15 @@ HF 镜像会复制并读取 `.env.template`，无需配齐这些 Variables；已
 `API_ACCESS_KEY` 会被 Pages 前端以 `VITE_API_ACCESS_KEY` 发送，因而无法对浏览器用户
 保密，只适合轻量防护。
 
+私人接口还要求请求头 `X-User-Token`。每个客户端用安全随机数生成 32 字节并编码为
+64 个小写十六进制字符。后端从该凭据派生公开的 `user_uuid`，请求中附带的 UUID 必须匹配。
+客户端可在创建会话时省略 UUID，使用响应中的值。凭据仅随请求头发送。CLI 按服务器和本机
+档案保存凭据，也可用 `UMAMUSUME_USER_TOKEN` 指定。Python SDK 可通过 `user_token=` 复用身份。
+
+限流读取 Uvicorn 提供的客户端地址。反向代理部署可在 `FORWARDED_ALLOW_IPS` 中列出
+受信代理的实际 IP，使 Uvicorn 解析代理转发的客户端地址。未配置受信代理时，经同一代理
+进入的用户会共享该代理的限额。
+
 触发限流返回 `429`，JSON 的 `retry_after` 与响应头 `Retry-After` 表示需要等待的秒数。
 Pages 和本地前端会显示倒计时，并在当前页面中暂停同类请求；普通 API 与对话 API
 分别等待，不进行高频轮询或自动重发。等待结束后由用户手动重试，未发送的对话输入保留。

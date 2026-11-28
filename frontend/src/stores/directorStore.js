@@ -16,14 +16,15 @@ import {
   fetchTtsJob,
 } from '@/services/api';
 import { DIALOGUE_INPUT_MODES } from '@/stores/chatStore';
-import { sceneHistoryCache } from '@/services/historyCache';
+import { newArchiveId, sceneHistoryCache } from '@/services/historyCache';
+import { localHistoryUser, restoreLocalOwner } from '@/services/browserIdentity';
 import { inputBatchError } from '@/services/inputLimits';
 
 
 const DIRECTOR_ACTIVE_SESSION_PREFIX = 'umamusume_director_active_v1';
 const DIRECTOR_HISTORY_INDEX_PREFIX = 'umamusume_director_history_index_v1';
 const DIRECTOR_DELETED_INDEX_PREFIX = 'umamusume_director_deleted_v1';
-const DIRECTOR_LOCAL_HISTORY_LIMIT = 30;
+const SCENES_PER_PAGE = 30;
 const TERMINAL_TTS_STATES = new Set(['ready', 'failed', 'cancelled', 'expired']);
 
 
@@ -80,12 +81,14 @@ const deletedIndexKey = (userUuid) => (
 );
 
 
-const readStringArray = (key) => {
+const profileValue = (keyFor, user) => localStorage.getItem(keyFor(user)) ?? localStorage.getItem(keyFor(localHistoryUser(user)));
+
+const readStringArray = (keyFor, user) => {
   if (typeof localStorage === 'undefined') {
     return [];
   }
   try {
-    const value = JSON.parse(localStorage.getItem(key) || '[]');
+    const value = JSON.parse(profileValue(keyFor, user) || '[]');
     return Array.isArray(value)
       ? value.map((item) => String(item || '')).filter(Boolean)
       : [];
@@ -108,12 +111,12 @@ const writeStringArray = (key, values) => {
 };
 
 
-const readSceneSnapshot = async (userUuid, sessionId) => {
+const readSceneSnapshot = async (userUuid, sessionId, options) => {
   if (!userUuid || !sessionId) {
     return null;
   }
   try {
-    const snapshot = await sceneHistoryCache.read(userUuid, sessionId);
+    const snapshot = restoreLocalOwner(await sceneHistoryCache.read(userUuid, sessionId, localHistoryUser(userUuid), options), userUuid);
     if (
       !snapshot
       || snapshot.schema_version !== 1
@@ -139,13 +142,13 @@ const writeSceneSnapshot = async (userUuid, snapshot) => {
     // only holds the small scene index / active ID, not megabytes of history.
     await sceneHistoryCache.write(userUuid, sessionId, snapshot);
     const indexKey = historyIndexKey(userUuid);
-    const sessionIds = [sessionId, ...readStringArray(indexKey).filter((item) => item !== sessionId)];
-    localStorage.setItem(indexKey, JSON.stringify(sessionIds.slice(0, DIRECTOR_LOCAL_HISTORY_LIMIT)));
-    for (const evicted of sessionIds.slice(DIRECTOR_LOCAL_HISTORY_LIMIT)) {
-      await sceneHistoryCache.remove(userUuid, evicted);
-    }
+    const sessionIds = [sessionId, ...readStringArray(historyIndexKey, userUuid).filter((item) => item !== sessionId)];
+    // The index preserves display order. The archive remains discoverable
+    // through IndexedDB even when localStorage is full.
+    writeStringArray(indexKey, sessionIds);
     return true;
-  } catch (_err) {
+  } catch (err) {
+    if (err.code === 'LOCAL_HISTORY_CHANGED') throw err;
     return false;
   }
 };
@@ -155,10 +158,12 @@ const removeSceneSnapshot = async (userUuid, sessionId) => {
   if (!userUuid || !sessionId || typeof localStorage === 'undefined') {
     return;
   }
-  await sceneHistoryCache.remove(userUuid, sessionId);
+  for (const user of new Set([userUuid, localHistoryUser(userUuid)])) {
+    await sceneHistoryCache.remove(user, sessionId);
+  }
   writeStringArray(
     historyIndexKey(userUuid),
-    readStringArray(historyIndexKey(userUuid)).filter((item) => item !== sessionId),
+    readStringArray(historyIndexKey, userUuid).filter((item) => item !== sessionId),
   );
 };
 
@@ -168,18 +173,38 @@ const markSceneDeleted = (userUuid, sessionId) => {
     deletedIndexKey(userUuid),
     [
       sessionId,
-      ...readStringArray(deletedIndexKey(userUuid))
+      ...readStringArray(deletedIndexKey, userUuid)
         .filter((item) => item !== sessionId),
-    ].slice(0, 100),
+    ],
   );
 };
 
 
-const localSceneSnapshots = async (userUuid) => (
-  (await Promise.all(readStringArray(historyIndexKey(userUuid))
-    .map((sessionId) => readSceneSnapshot(userUuid, sessionId))))
-    .filter(Boolean)
-);
+const retainsFields = (remote, saved) => {
+  if (saved == null) return remote == null;
+  if (Array.isArray(saved)) return Array.isArray(remote) && remote.length === saved.length
+    && saved.every((item, index) => retainsFields(remote[index], item));
+  if (typeof saved !== 'object') return remote === saved;
+  return remote != null && Object.entries(saved).every(([key, value]) => retainsFields(remote[key], value));
+};
+
+const includesLocalScene = (remote, local) => {
+  if (remote.session_id !== local.session_id
+    || !retainsFields(remote.template, local.template)
+    || (remote.story_outline || '') !== (local.story_outline || '')
+    || !retainsFields(remote.participants, local.participants)
+    || (remote.turn_index || 0) < (local.turn_index || 0)) return false;
+  const events = remote.events || [];
+  if (events.length === local.events.length && !retainsFields(remote.scene_state, local.scene_state)) return false;
+  return (local.events || []).every((event, index) => {
+    const next = events[index];
+    if (!next || next.event_id !== event.event_id || next.actor?.actor_id !== event.actor?.actor_id
+      || JSON.stringify(next.target_actor_ids || []) !== JSON.stringify(event.target_actor_ids || [])) return false;
+    return ['turn_index', 'revision', 'event_type', 'content', 'action', 'dialogue'].every(
+      (field) => (next[field] || '') === (event[field] || ''),
+    ) && retainsFields(next.scene_patch, event.scene_patch);
+  });
+};
 
 
 const snapshotSummary = (snapshot) => {
@@ -210,7 +235,7 @@ const readActiveSession = (userUuid) => {
     return '';
   }
   try {
-    const payload = JSON.parse(localStorage.getItem(activeSessionKey(userUuid)) || '{}');
+    const payload = JSON.parse(profileValue(activeSessionKey, userUuid) || '{}');
     return String(payload?.sessionId || '');
   } catch (_err) {
     return '';
@@ -222,19 +247,22 @@ const writeActiveSession = (userUuid, sessionId) => {
   if (!userUuid || !sessionId || typeof localStorage === 'undefined') {
     return;
   }
-  localStorage.setItem(activeSessionKey(userUuid), JSON.stringify({
-    version: 1,
-    sessionId,
-    savedAt: new Date().toISOString(),
-  }));
+  try {
+    localStorage.setItem(activeSessionKey(userUuid), JSON.stringify({ version: 1, sessionId, savedAt: new Date().toISOString() }));
+  } catch (_) { /* The scene can still be opened from history if storage is full. */ }
 };
+
+export const hasLocalDirectorHistory = (userUuid) => Boolean(userUuid && (
+  readActiveSession(userUuid) || readStringArray(historyIndexKey, userUuid).length
+));
 
 
 const clearActiveSession = (userUuid) => {
   if (!userUuid || typeof localStorage === 'undefined') {
     return;
   }
-  localStorage.removeItem(activeSessionKey(userUuid));
+  if (localHistoryUser(userUuid) === userUuid) localStorage.removeItem(activeSessionKey(userUuid));
+  else localStorage.setItem(activeSessionKey(userUuid), '{}');
 };
 
 
@@ -289,6 +317,9 @@ export const useDirectorStore = defineStore('director', {
     inputMode: 'dialogue',
     queuedEvents: [],
     historyScenes: [],
+    historyLimit: SCENES_PER_PAGE,
+    hasMoreHistory: false,
+    historyRequest: 0,
     currentUserUuid: '',
     isRestoring: false,
     isHistoryLoading: false,
@@ -297,11 +328,25 @@ export const useDirectorStore = defineStore('director', {
     error: null,
     historyError: null,
     cacheWarning: '',
+    archiveReadOnly: false,
+    archiveConflict: false,
+    pendingCopyId: '',
     voicePollers: {},
   }),
 
   actions: {
     async init(userUuid = '') {
+      const user = String(userUuid || '').trim();
+      this.currentUserUuid = user;
+      const active = user && !this.sessionId && readActiveSession(user);
+      await Promise.all([
+        this._loadTemplates(),
+        active && this.restoreActiveSession(active, user),
+        user && this.refreshHistory(user),
+      ]);
+    },
+
+    async _loadTemplates() {
       if (!this.templates.length) {
         try {
           const data = await fetchDirectorTemplates();
@@ -314,33 +359,21 @@ export const useDirectorStore = defineStore('director', {
         }
       }
 
-      const normalizedUserUuid = String(userUuid || '').trim();
-      if (!normalizedUserUuid) {
-        return;
-      }
-      this.currentUserUuid = normalizedUserUuid;
-      if (!this.sessionId) {
-        const activeSessionId = readActiveSession(normalizedUserUuid);
-        if (activeSessionId) {
-          await this.restoreActiveSession(activeSessionId, normalizedUserUuid);
-        }
-      }
-      await this.refreshHistory(normalizedUserUuid);
     },
 
-    async _applySnapshot(data, userUuid = '') {
+    async _applySnapshot(data, userUuid = '', localSnapshot = undefined, persist = true) {
       this._clearVoicePollers();
       const resolvedUserUuid = data.user_uuid || userUuid || this.currentUserUuid;
-      const localSnapshot = await readSceneSnapshot(
-        resolvedUserUuid,
-        data.session_id || '',
-      );
+      if (localSnapshot === undefined) localSnapshot = await readSceneSnapshot(resolvedUserUuid, data.session_id || '');
       const localVoiceByEvent = new Map(
         (localSnapshot?.events || [])
           .filter((event) => event.event_id && event.voice?.job_id)
           .map((event) => [event.event_id, event.voice]),
       );
+      if (this.sessionId !== data.session_id) this.pendingCopyId = '';
       this.sessionId = data.session_id || '';
+      this.archiveReadOnly = Boolean(data.archiveReadOnly);
+      this.archiveConflict = Boolean(data.archiveConflict);
       this.activeTemplate = data.template || null;
       this.participants = data.participants || [];
       this.sceneState = data.scene_state || {};
@@ -365,9 +398,13 @@ export const useDirectorStore = defineStore('director', {
       if (resolvedUserUuid) {
         this.currentUserUuid = resolvedUserUuid;
       }
+      if (this.archiveReadOnly) {
+        this.cacheWarning = data.archiveNotice || '已打开本机场景，可查看和导出。连接恢复后可重试。';
+        return;
+      }
       if (this.sessionId && this.currentUserUuid) {
         writeActiveSession(this.currentUserUuid, this.sessionId);
-        await this._persistCurrentScene();
+        if (persist) await this._persistCurrentScene();
         this.events.forEach((event) => {
           if (
             event.voice?.job_id
@@ -416,7 +453,17 @@ export const useDirectorStore = defineStore('director', {
       if (!snapshot) {
         return false;
       }
-      const saved = await writeSceneSnapshot(this.currentUserUuid, snapshot);
+      let saved;
+      try {
+        saved = await writeSceneSnapshot(this.currentUserUuid, snapshot);
+      } catch (_) {
+        if (this.sessionId === snapshot.session_id && this.currentUserUuid === snapshot.user_uuid) {
+          this.archiveReadOnly = true;
+          this._clearVoicePollers();
+          this.cacheWarning = '另一标签页已更新本机场景。可以先导出当前画面，再重新连接以打开最新进度。';
+        }
+        return false;
+      }
       if (this.sessionId === snapshot.session_id && this.currentUserUuid === snapshot.user_uuid) {
         this.cacheWarning = saved ? '' : '浏览器历史保存失败（空间不足或存储不可用），当前场景可能无法在服务重启后恢复。';
       }
@@ -425,6 +472,9 @@ export const useDirectorStore = defineStore('director', {
 
     _clearCurrentScene() {
       this._clearVoicePollers();
+      this.archiveReadOnly = false;
+      this.archiveConflict = false;
+      this.pendingCopyId = '';
       this.sessionId = '';
       this.activeTemplate = null;
       this.participants = [];
@@ -555,36 +605,24 @@ export const useDirectorStore = defineStore('director', {
       poll();
     },
 
-    async _loadSessionWithFallback(sessionId, userUuid) {
-      const localSnapshot = await readSceneSnapshot(userUuid, sessionId);
+    async _loadSessionWithFallback(sessionId, userUuid, local) {
       try {
-        return await fetchDirectorSession(sessionId, userUuid);
-      } catch (_liveError) {
+        return { data: await fetchDirectorSession(sessionId, userUuid) };
+      } catch (liveError) {
+        if (liveError.status !== 404) throw liveError;
         try {
-          return await resumeDirectorHistory(sessionId, userUuid);
+          return { data: await resumeDirectorHistory(sessionId, userUuid) };
         } catch (historyError) {
-          if (!localSnapshot) {
+          if (historyError.status !== 404 || !local) {
             throw historyError;
           }
-          return recoverDirectorSession(localSnapshot, userUuid);
+          return { data: await recoverDirectorSession(local, userUuid), recovered: true };
         }
       }
     },
 
     async restoreActiveSession(sessionId, userUuid) {
-      this.isRestoring = true;
-      this.historyError = null;
-      try {
-        const data = await this._loadSessionWithFallback(sessionId, userUuid);
-        await this._applySnapshot(data, userUuid);
-        return true;
-      } catch (err) {
-        clearActiveSession(userUuid);
-        this.historyError = err.message || '上次场景已经无法恢复。';
-        return false;
-      } finally {
-        this.isRestoring = false;
-      }
+      return this.resumeScene(sessionId, userUuid);
     },
 
     async refreshHistory(userUuid = '') {
@@ -593,35 +631,54 @@ export const useDirectorStore = defineStore('director', {
         return;
       }
       this.currentUserUuid = resolvedUserUuid;
+      const request = ++this.historyRequest;
+      this.hasMoreHistory = false;
       this.isHistoryLoading = true;
       this.historyError = null;
       const deletedIds = new Set(
-        readStringArray(deletedIndexKey(resolvedUserUuid)),
+        readStringArray(deletedIndexKey, resolvedUserUuid),
       );
-      const localScenes = (await localSceneSnapshots(resolvedUserUuid))
-        .filter((snapshot) => !deletedIds.has(snapshot.session_id))
-        .map(snapshotSummary);
+      const ids = new Set([
+        ...readStringArray(historyIndexKey, resolvedUserUuid),
+        ...await sceneHistoryCache.list(resolvedUserUuid, localHistoryUser(resolvedUserUuid)),
+      ]);
+      const localIds = [...ids].filter((id) => !deletedIds.has(id));
+      const limit = this.historyLimit;
+      const visible = await Promise.all(localIds.slice(0, limit).map(
+        (id) => readSceneSnapshot(resolvedUserUuid, id, { trackWrites: false }),
+      ));
+      if (request !== this.historyRequest) return;
+      const localScenes = visible.filter(Boolean).map(snapshotSummary);
+      this.hasMoreHistory = localIds.length > limit;
       this.historyScenes = localScenes;
       try {
-        const data = await fetchDirectorHistory(resolvedUserUuid);
+        const data = await fetchDirectorHistory(resolvedUserUuid, limit + 1);
+        if (request !== this.historyRequest) return;
         const merged = new Map(
           (data.scenes || [])
             .filter((scene) => !deletedIds.has(scene.session_id))
             .map((scene) => [scene.session_id, scene]),
         );
         localScenes.forEach((scene) => merged.set(scene.session_id, scene));
+        this.hasMoreHistory ||= merged.size > limit || (data.scenes || []).length > limit;
         this.historyScenes = [...merged.values()].sort(
           (left, right) => (
             Date.parse(right.updated_at || 0) - Date.parse(left.updated_at || 0)
           ),
-        );
+        ).slice(0, limit);
       } catch (err) {
-        if (!localScenes.length) {
+        if (request === this.historyRequest && !localScenes.length) {
           this.historyError = err.message || '读取场景历史失败。';
         }
       } finally {
-        this.isHistoryLoading = false;
+        if (request === this.historyRequest) this.isHistoryLoading = false;
       }
+    },
+
+    async showMoreHistory() {
+      if (!this.hasMoreHistory) return;
+      this.historyLimit += SCENES_PER_PAGE;
+      await this.refreshHistory();
     },
 
     async resumeScene(sessionId, userUuid = '') {
@@ -632,15 +689,55 @@ export const useDirectorStore = defineStore('director', {
       this.isRestoring = true;
       this.error = null;
       this.historyError = null;
+      const local = await readSceneSnapshot(resolvedUserUuid, sessionId);
       try {
-        const data = await this._loadSessionWithFallback(
-          sessionId,
-          resolvedUserUuid,
-        );
-        await this._applySnapshot(data, resolvedUserUuid);
+        if (local) {
+          await this._applySnapshot({ ...local, archiveReadOnly: true, archiveNotice: '已打开本机场景，正在连接服务器。' }, resolvedUserUuid, local);
+        }
+        const { data, recovered } = await this._loadSessionWithFallback(sessionId, resolvedUserUuid, local);
+        const audits = new Set((data.context_checkpoints || []).map((cp) => cp.checkpoint_id));
+        const missingMemory = !recovered && (Number(local?.context_checkpoint?.revision || 0) > Number(data.context_checkpoint?.revision || 0)
+          || local?.context_checkpoints?.some((cp) => !audits.has(cp.checkpoint_id)));
+        if (local && (!includesLocalScene(data, local) || missingMemory)) {
+          this.archiveConflict = true;
+          this.cacheWarning = '服务器场景与本机进度不同。可将本机进度另存为新场景后继续。';
+          return true;
+        }
+        const persist = !local || !sceneHistoryCache.hasRevision(resolvedUserUuid, sessionId)
+          || local.events.length !== data.events?.length || local.turn_index !== data.turn_index
+          || JSON.stringify(local.context_checkpoint) !== JSON.stringify(data.context_checkpoint)
+          || JSON.stringify(local.context_checkpoints) !== JSON.stringify(data.context_checkpoints);
+        await this._applySnapshot(data, resolvedUserUuid, local, persist);
         return true;
       } catch (err) {
+        if (local) {
+          this.cacheWarning = `本机场景可查看和导出。连接或恢复失败，重试即可重新连接。${err.message || ''}`;
+          return true;
+        }
         this.historyError = err.message || '恢复场景失败。';
+        return false;
+      } finally {
+        this.isRestoring = false;
+      }
+    },
+
+    async continueLocalCopy() {
+      if (!this.archiveConflict || this.isRestoring) return false;
+      this.isRestoring = true;
+      try {
+        const local = await readSceneSnapshot(this.currentUserUuid, this.sessionId);
+        if (!local) throw new Error('无法读取本机场景。');
+        this.pendingCopyId ||= newArchiveId();
+        const id = this.pendingCopyId;
+        const rebind = (cp) => cp?.session_id === local.session_id ? { ...cp, session_id: id } : cp;
+        const copy = { ...local, session_id: id, context_checkpoint: rebind(local.context_checkpoint),
+          context_checkpoints: (local.context_checkpoints || []).map(rebind) };
+        const data = await recoverDirectorSession(copy, this.currentUserUuid);
+        if (!includesLocalScene(data, copy)) throw new Error('新场景的进度与本机存档不一致。');
+        await this._applySnapshot(data, this.currentUserUuid, local);
+        return true;
+      } catch (err) {
+        this.cacheWarning = err.message || '暂时无法另存场景，可重试。';
         return false;
       } finally {
         this.isRestoring = false;
@@ -719,6 +816,7 @@ export const useDirectorStore = defineStore('director', {
     },
 
     queueEvent(content) {
+      if (this.archiveReadOnly) return false;
       const limitError = inputBatchError([...this.queuedEvents.map((event) => event.content), content]);
       if (limitError) { this.error = limitError; return false; }
       const text = String(content || '').trim();
@@ -796,11 +894,12 @@ export const useDirectorStore = defineStore('director', {
 
     async resetScene() {
       const sessionId = this.sessionId;
+      const wasReadOnly = this.archiveReadOnly;
       const userUuid = this.currentUserUuid;
       this._clearCurrentScene();
       clearActiveSession(userUuid);
       this.error = null;
-      if (sessionId) {
+      if (sessionId && !wasReadOnly) {
         try {
           await deleteDirectorSession(sessionId, userUuid);
         } catch (_err) {
@@ -839,7 +938,7 @@ export const useDirectorStore = defineStore('director', {
 
     async regenerateReply(event, generateVoice = false) {
       if (
-        !this.sessionId
+        !this.sessionId || this.archiveReadOnly
         || this.isLoading
         || !event?.event_id
       ) {
@@ -910,7 +1009,7 @@ export const useDirectorStore = defineStore('director', {
     },
 
     async sendTurn(content = '', generateVoice = false) {
-      if (!this.sessionId || this.isLoading) {
+      if (!this.sessionId || this.archiveReadOnly || this.isLoading) {
         return false;
       }
       const limitError = inputBatchError([...this.queuedEvents.map((event) => event.content), ...(content ? [content] : [])]);

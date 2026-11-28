@@ -17,6 +17,7 @@ from umamusume_agent.director.models import (
 )
 from umamusume_agent.director.runtime import DirectorRuntime
 from umamusume_agent.director.service import DirectorService
+from umamusume_agent.director.timeline import SceneTimeline
 from umamusume_agent.server.stage_routes import create_stage_router
 from umamusume_agent.stage.context import StageDirectorContextBuilder
 from umamusume_agent.stage.models import (
@@ -150,6 +151,28 @@ def _make_director_service(temp_dir, director_runtime):
 
 
 class StageIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_stage_context_updates_only_changed_fields_and_keeps_one_system_message(self):
+        builder = StageDirectorContextBuilder(settings=_Settings, max_speakers=2)
+        template = _TemplateRepository.get("test_scene")
+        thread = builder.create_thread(template=template, participants=[])
+        timeline = SceneTimeline(initial_state=template.initial_state)
+        stage = {"scene_id": "track", "actors": ["player"], "anchors": ["bench"]}
+        builder.append_stage_turn(thread, timeline=timeline, stage_context=stage)
+        first = list(thread.messages)
+        self.assertEqual(json.loads(first[-1]["content"])["live_stage"], stage)
+        thread.reply_count = 25
+        stage["actors"].append("uma_a")
+        del stage["anchors"]
+        builder.append_stage_turn(thread, timeline=timeline, stage_context=stage)
+        packet = json.loads(thread.messages[-1]["content"])
+        self.assertEqual(thread.messages[:len(first)], first)
+        self.assertEqual(sum(m["role"] == "system" for m in thread.messages), 1)
+        self.assertIn("backend_reminder", packet)
+        self.assertNotIn("current_scene_state", packet)
+        self.assertEqual(packet["live_stage_patch"], {"actors": ["player", "uma_a"], "anchors": None})
+        builder.append_stage_turn(thread, timeline=timeline, stage_context={**stage, "scene_id": "garden"})
+        self.assertIn("live_stage", json.loads(thread.messages[-1]["content"]))
+
     async def test_runtime_accepts_bound_stage_id_distinct_from_agent_id(self):
         runtime = DirectorRuntime(
             json_runtime=_FakeJsonRuntime(

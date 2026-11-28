@@ -16,7 +16,7 @@ class InputLimitApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_single_input_boundary_unicode_and_batch_rejected_without_mutation(self):
         _, services, client = self.make_app()
         loaded = await self.load_session(client)
-        session = services.session_store.get(loaded['session_id'])
+        session = services.session_store.get(loaded['session_id'], owner=loaded['user_uuid'])
         response = await client.post('/chat', json={'session_id': session.session_id, 'message': '😀' * 10000})
         self.assertEqual(response.status_code, 200, response.text)
         before = session.history_file.read_bytes()
@@ -50,7 +50,7 @@ class InputLimitApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_history_has_separate_limits_and_rejection_keeps_disk_memory_unchanged(self):
         _, services, client = self.make_app()
         loaded = await self.load_session(client)
-        session = services.session_store.get(loaded['session_id'])
+        session = services.session_store.get(loaded['session_id'], owner=loaded['user_uuid'])
         payload = {'session_id': session.session_id, 'messages': [{'role': 'user', 'content': '旧' * 10001}]}
         self.assertEqual((await client.post('/history/import', json=payload)).status_code, 200)
         self.assertEqual(len(session.history[0]['content']), 10001)
@@ -72,7 +72,7 @@ class InputLimitApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_body_size_limits_have_cors_and_reject_even_unknown_fields(self):
         _, services, client = self.make_app()
         loaded = await self.load_session(client)
-        session = services.session_store.get(loaded['session_id'])
+        session = services.session_store.get(loaded['session_id'], owner=loaded['user_uuid'])
         before = session.history_file.read_bytes()
         with patch('umamusume_agent.server.body_limit.MAX_REQUEST_BYTES', 100):
             response = await client.post('/chat', json={'session_id': session.session_id, 'message': 'hi', 'unused': 'x' * 101},

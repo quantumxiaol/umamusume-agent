@@ -3,8 +3,8 @@
 const CHAT_PATHS = new Set(['/chat', '/chat_stream', '/director/turn', '/director/turn_stream', '/stage/turn']);
 const bucketFor = (url) => {
   const path = new URL(url, 'http://local').pathname;
-  if (path === '/' || path === '/audio' || (path.startsWith('/tts/jobs/') && path.endsWith('/audio'))) return null;
-  return CHAT_PATHS.has(path) ? 'chat' : 'default';
+  if (path === '/' || path === '/audio') return null;
+  return CHAT_PATHS.has(path) || (path.startsWith('/director/sessions/') && path.endsWith('/regenerate')) ? 'chat' : 'default';
 };
 
 export function createRateLimitTracker(now = Date.now) {

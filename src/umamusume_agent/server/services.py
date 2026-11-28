@@ -17,6 +17,7 @@ from ..director.service import DirectorService
 from ..director.session import SceneSession
 from ..director.templates import SceneTemplateRepository
 from ..llm_usage import DeepSeekUsageTracker
+from ..legacy_history import PRIVATE_HISTORY
 from ..stage import StageDirectorContextBuilder, StageSceneService
 from ..tts import TTSMCPClient, TTSMCPConfig, VoiceService
 from .sessions import DialogueSessionStore
@@ -35,8 +36,8 @@ class ServerServices:
     director_service: DirectorService
     stage_director_service: DirectorService
     stage_scene_service: StageSceneService
-    director_sessions: dict[str, SceneSession] = field(default_factory=dict)
-    stage_sessions: dict[str, SceneSession] = field(default_factory=dict)
+    director_sessions: dict[tuple[str, str], SceneSession] = field(default_factory=dict)
+    stage_sessions: dict[tuple[str, str], SceneSession] = field(default_factory=dict)
 
 
 def build_services(
@@ -45,8 +46,9 @@ def build_services(
 ) -> ServerServices:
     """Build the production graph, allowing offline clients/settings in tests."""
     outputs_dir = Path(settings.OUTPUTS_DIRECTORY)
-    history_dir = Path(settings.DIALOGUE_HISTORY_DIRECTORY)
-    director_history_dir = Path(settings.DIRECTOR_HISTORY_DIRECTORY)
+    # UUID-only legacy archives have no proof of ownership.
+    history_dir = Path(settings.DIALOGUE_HISTORY_DIRECTORY) / PRIVATE_HISTORY
+    director_history_dir = Path(settings.DIRECTOR_HISTORY_DIRECTORY) / PRIVATE_HISTORY
     characters_dir = Path(settings.CHARACTERS_DIRECTORY)
     for directory in (outputs_dir, history_dir, director_history_dir):
         directory.mkdir(parents=True, exist_ok=True)

@@ -1,5 +1,6 @@
 """HTTP session registry and expiry; dialogue state remains in dialogue/."""
 import logging
+from collections.abc import MutableMapping
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -9,10 +10,35 @@ from ..character import CharacterConfig
 from ..dialogue.context import LegacyDialogueContextBuilder
 from ..dialogue.history import create_history_file_path, load_persistent_history, load_history_memory
 from ..dialogue.session import DialogueSession
+from ..director.session import SceneSession
 from ..tts import VoiceService
 from .http_utils import normalize_user_uuid
 
 logger = logging.getLogger(__name__)
+
+SceneSessions = MutableMapping[tuple[str, str], SceneSession]
+
+
+def _scene_expired(session: SceneSession, ttl: int, now: datetime) -> bool:
+    return ttl > 0 and not session.lock.locked() and (now - session.last_active_at).total_seconds() > ttl
+
+
+def live_scene(sessions: SceneSessions, owner: str, session_id: str, ttl: int) -> SceneSession | None:
+    key = (owner, session_id)
+    session = sessions.get(key)
+    if session and _scene_expired(session, ttl, datetime.now()):
+        del sessions[key]
+        return None
+    if session:
+        session.touch()
+    return session
+
+
+def cleanup_scenes(sessions: SceneSessions, ttl: int) -> None:
+    if ttl > 0:
+        now = datetime.now()
+        for key in [key for key, session in sessions.items() if _scene_expired(session, ttl, now)]:
+            del sessions[key]
 
 
 class DialogueSessionStore:
@@ -66,10 +92,10 @@ class DialogueSessionStore:
         )
         return session
 
-    def get(self, session_id: str) -> Optional[DialogueSession]:
+    def get(self, session_id: str, *, owner: str) -> Optional[DialogueSession]:
         """获取会话"""
         session = self.sessions.get(session_id)
-        if not session:
+        if not session or session.user_uuid != owner:
             return None
         if self.is_expired(session):
             self.sessions.pop(session_id, None)

@@ -110,17 +110,14 @@ def validated_checkpoints(session, candidates, history=None) -> list[HistoryChec
 def memory_messages(session, *, history: list[dict] | None = None, text_only=False,
                     checkpoint: HistoryCheckpoint | None = None) -> list[dict]:
     history = session.history if history is None else history
-    # Render against absolute history indices so periodic reminders do not move
-    # when a prefix is compacted. This does not send the covered prefix to the LLM.
-    original = list(session.context_builder.build(
-        character=session.character, history=history, text_only=text_only,
-    ).messages)
     checkpoint = checkpoint if checkpoint is not None else session.checkpoint
-    if checkpoint is None:
-        return original
-    return [original[0], {
-        "role": "user", "content": MEMORY_HEADER + checkpoint.summary + "\n</conversation_memory>",
-    }, *original[1 + checkpoint.covered_messages:]]
+    messages = list(session.context_builder.build(
+        character=session.character, history=history, text_only=text_only,
+        history_start=checkpoint.covered_messages if checkpoint else 0,
+    ).messages)
+    if checkpoint:
+        messages.insert(1, {"role": "user", "content": MEMORY_HEADER + checkpoint.summary + "\n</conversation_memory>"})
+    return messages
 
 
 def checkpoint_payload(session):

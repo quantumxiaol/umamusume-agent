@@ -183,7 +183,15 @@ Value: 与 HF Secret API_ACCESS_KEY 完全相同
 ```
 
 GitHub Pages 是静态前端，所有 `VITE_*` 值都会进入浏览器可读的 JavaScript。
-`VITE_API_ACCESS_KEY` 只是防止无意请求的软门槛，不是真正认证。
+`VITE_API_ACCESS_KEY` 可以公开。单聊、导演、Stage、用量和生成的语音另行验证每个浏览器
+独立生成的 256 位随机凭据 `X-User-Token`。Pages 自动管理该凭据，HF 无需新增 Secret。
+公开的用户 UUID 和会话 ID 可以用于标识记录，读取和修改都需要同一浏览器的凭据。
+
+Pages 和 HF Space 可以同步发布。用户的主存档在原浏览器的同一 Pages 站点中。继续使用原来的后端地址时，即使 Space 重建后是空盘，重新打开角色或导演场景即可从本机恢复全文和可复用的压缩记忆。
+
+页面先显示本机记录，连接后会检查 `/capabilities` 的 `browser_owner_token: 1`，再发送私有请求。HF 暂时不可用时，已打开的页面仍能查看和导出本机记录。新版会读取旧 UUID 下的缓存，续写保存到新身份，旧 UUID 和旧缓存继续保留。清除站点数据或更换设备之前，请导出要保留的存档。
+
+单聊导出的 JSON 可以重新导入。导演模式导出的 Markdown 用于阅读，继续原场景需要保留该浏览器的站点数据。
 
 **绝对不要把 `ROLEPLAY_LLM_MODEL_API_KEY` 放入 GitHub Pages Secret、Variable、
 `.env` 或任何 `VITE_*` 变量。**
@@ -191,6 +199,20 @@ GitHub Pages 是静态前端，所有 `VITE_*` 值都会进入浏览器可读的
 提交后进入 `Actions -> Deploy Frontend to GitHub Pages -> Run workflow`。以后
 `frontend/**` 推送到 `main` 会自动重新发布。GitHub Actions Variables 的说明见
 [GitHub 官方文档](https://docs.github.com/actions/concepts/workflows-and-actions/variables)。
+
+### 恢复只保存在旧服务器的历史
+
+这个后台流程只适用于需要找回、且仅存在旧 Space 上的记录。如果这些目录位于容器临时盘，请在重建前备份 `DIALOGUE_HISTORY_DIRECTORY` 和 `DIRECTOR_HISTORY_DIRECTORY`。新版后端在各自的 `owners-v1/` 子目录中保存新记录。
+
+仅有后台副本时，由 Space 管理员通过可信渠道核实旧存档的归属，再在新版后端运行以下命令。两个参数分别取自旧导出文件的 `user_uuid` 和新版页面「存档身份与旧记录」中的当前公开 UUID。命令只在后台运行，用户无需提供浏览器私人凭据。
+
+```bash
+python -m umamusume_agent.legacy_history --legacy-user OLD_UUID --owner NEW_UUID
+```
+
+默认从当前配置的两个历史根目录读取旧文件。若备份挂载在其他位置，使用 `--dialogue-source`、`--director-source` 指向分别包含旧 UUID 子目录的根目录。命令按单聊和导演分别生成完整副本，保留会话 ID、时间、原始模型 JSON 和压缩记忆。每类副本完成后一次性发布，原目录保持原样。重复运行会识别已恢复的副本，用户刚续写或删除的内容按当前状态保留。
+
+重新打开角色或场景后可以继续对话。若新版已替换过同一角色的历史，页面「存档身份与旧记录」可独立下载本机或后台恢复的旧单聊。同一导演场景已在新版续写时优先打开当前版本，已导入的旧场景副本也能通过带浏览器凭据的 `GET /director/history/{session_id}/restored` 单独查看。
 
 ## 4. GitHub 与 HF 代码同步
 
@@ -227,7 +249,7 @@ Secret。只有自己增加同步 Action 时，才应把 HF Token 保存为 GitH
 - LLM `401` / `invalid api key`：Key 错误，或 Base URL 与 Key 地域不一致。
 - Pages 仍请求原作者 HF：`VITE_API_BASE_URL` 未改，或 Pages Action 没有重新运行。
 - Pages 空白或资源 `404`：`VITE_BASE_PATH` 与 GitHub 仓库名不一致。
-- Pages API `401`：HF `API_ACCESS_KEY` 与 GitHub `VITE_API_ACCESS_KEY` 不一致。
+- Pages API 返回 `401` 时，检查 HF `API_ACCESS_KEY` 和 GitHub `VITE_API_ACCESS_KEY` 是否一致。如果只有私人接口返回 `401`，确认 Pages 已更新到会发送 `X-User-Token` 的版本。
 - 首次请求超时、稍后恢复：HF 免费 Space 可能正在唤醒。
 
 ## 生产 TTS
