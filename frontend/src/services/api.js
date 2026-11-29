@@ -40,7 +40,8 @@ apiClient.interceptors.request.use(async (request) => {
 });
 apiClient.interceptors.response.use((response) => response, (error) => {
   if (error.response?.status === 429) {
-    throw rateLimits.record(error.config?.url || '/', error.response.headers?.['retry-after'], error.response.data?.retry_after);
+    const { data, headers } = error.response;
+    throw rateLimits.record(error.config?.url || '/', headers?.['retry-after'], data?.retry_after, data?.limit_scope);
   }
   throw error;
 });
@@ -67,7 +68,7 @@ async function checkStreamResponse(response, url) {
   let data;
   try { data = JSON.parse(text); } catch (_) { data = {}; }
   if (response.status === 429) {
-    throw rateLimits.record(url, response.headers.get('Retry-After'), data?.retry_after);
+    throw rateLimits.record(url, response.headers.get('Retry-After'), data?.retry_after, data?.limit_scope);
   }
   throw Object.assign(new Error(`Server Error: ${response.status} - ${errorDetail(data?.detail || text)}`), { status: response.status });
 }

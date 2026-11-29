@@ -25,9 +25,8 @@ onUnmounted(() => {
 
 <template>
   <aside v-if="waits.length" class="rate-limit-notice" role="status">
-    请求过于频繁：
     <span v-for="wait in waits" :key="wait.bucket">
-      {{ wait.bucket === 'chat' ? '对话生成' : '历史同步、列表等操作' }}请等待 {{ wait.seconds }} 秒。
+      {{ wait.reason }}，{{ wait.bucket === 'chat' ? '对话生成' : '历史同步、列表等操作' }}请等待 {{ wait.seconds }} 秒。
     </span>
     等待结束后请手动重试，不会自动发送对话。
   </aside>

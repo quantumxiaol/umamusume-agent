@@ -144,6 +144,10 @@ restoring the browser snapshot resumes status lookup from the stored `job_id`.
 Audio is a temporary backend file under `outputs/tts_jobs/`. Job TTL cleanup
 removes both the in-memory record and its file. Audio responses include
 `Cache-Control: private, no-store`.
+After the first download, the message button keeps a Blob URL in memory for
+pause, resume and replay. A clip can finish playing and replay after the job
+expires while its button stays mounted. Switching jobs or leaving the view
+cancels pending downloads and releases the audio.
 
 Hugging Face restarts lose in-memory jobs and temporary audio. The Chinese
 conversation or public director timeline remains recoverable using the existing

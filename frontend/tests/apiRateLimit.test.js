@@ -83,3 +83,13 @@ test('ordinary HTTP failures do not start a cooldown; fetch retains status', asy
   await assert.rejects(api.chatStream('s', 'hi', false, () => {}), { status: 401 });
   assert.deepEqual(tracker.snapshot(), []);
 });
+
+test('ordinary and streaming clients display the server-wide limit reason', async () => {
+  const regular = await setup({ data: { retry_after: 12, limit_scope: 'global_rate' } });
+  await assert.rejects(regular.api.fetchCharacters(), /服务器当前请求量已达上限.*12 秒/);
+  assert.equal(regular.tracker.snapshot()[0].reason, '服务器当前请求量已达上限');
+  const stream = await setup({ data: { retry_after: 1, limit_scope: 'global_concurrency' } });
+  await assert.rejects(stream.api.chatStream('s', 'hi'), /生成名额已满.*1 秒/);
+  assert.throws(() => stream.tracker.check('/director/turn'), /生成名额已满/);
+  assert.doesNotThrow(() => stream.tracker.check('/history'));
+});

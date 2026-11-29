@@ -6,7 +6,6 @@ import logging
 from collections import OrderedDict, deque
 from math import ceil
 from time import monotonic
-from typing import Optional
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -14,6 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 
 from ..llm_diagnostics import llm_request_scope
+from .identity import owner_from_token
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +25,26 @@ def _get_client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _retry_after(bucket: deque[float], now: float, window: int, limit: int) -> int:
+    while bucket and bucket[0] <= now - window:
+        bucket.popleft()
+    return max(1, ceil(bucket[0] + window - now)) if len(bucket) >= limit else 0
+
+
 def install_api_protection(app: FastAPI, *, settings) -> None:
-    """Each app owns its rate-limit buckets and lock (no module globals)."""
+    """Each application worker owns its sliding windows and active generation count."""
     API_ACCESS_KEY = (settings.API_ACCESS_KEY or "").strip()
     API_RATE_LIMIT_ENABLED = settings.API_RATE_LIMIT_ENABLED
     API_RATE_LIMIT_WINDOW_SECONDS = max(1, settings.API_RATE_LIMIT_WINDOW_SECONDS)
-    API_RATE_LIMIT_MAX_REQUESTS = max(1, settings.API_RATE_LIMIT_MAX_REQUESTS)
-    API_CHAT_RATE_LIMIT_MAX_REQUESTS = max(1, settings.API_CHAT_RATE_LIMIT_MAX_REQUESTS)
+    client_limits = {
+        'default': max(1, settings.API_RATE_LIMIT_MAX_REQUESTS),
+        'chat': max(1, settings.API_CHAT_RATE_LIMIT_MAX_REQUESTS),
+    }
+    global_limits = {
+        'default': max(1, settings.API_GLOBAL_RATE_LIMIT_MAX_REQUESTS),
+        'chat': max(1, settings.API_GLOBAL_CHAT_RATE_LIMIT_MAX_REQUESTS),
+    }
+    max_active_chats = max(1, settings.API_GLOBAL_CHAT_MAX_CONCURRENCY)
     API_AUTH_EXEMPT_PATHS = {"/", "/audio"}
     _CHAT_ENDPOINTS = {
         "/chat",
@@ -40,8 +53,9 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
         "/director/turn_stream",
         "/stage/turn",
     }
-    _rate_limit_buckets: OrderedDict[str, deque[float]] = OrderedDict()
-    _rate_limit_lock = asyncio.Lock()
+    client_buckets: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
+    global_buckets: dict[str, deque[float]] = {'default': deque(), 'chat': deque()}
+    active_chats = 0
 
     def _requires_api_key(request: Request) -> bool:
         if request.method == "OPTIONS":
@@ -53,54 +67,58 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
             return False
         return True
 
-    async def _check_rate_limit(request: Request) -> Optional[JSONResponse]:
-        if not API_RATE_LIMIT_ENABLED:
-            return None
-
+    def admit(request: Request) -> tuple[JSONResponse | None, bool]:
+        # No await between checking and charging the windows/slot on this worker's event loop.
+        nonlocal active_chats
         path = request.url.path
-        if request.method == "OPTIONS":
-            return None
-        if path in API_AUTH_EXEMPT_PATHS:
-            return None
+        if not API_RATE_LIMIT_ENABLED or request.method == 'OPTIONS' or path in API_AUTH_EXEMPT_PATHS:
+            return None, False
 
-        client_ip = _get_client_ip(request)
-        is_chat = path in _CHAT_ENDPOINTS or (path.startswith("/director/sessions/") and path.endswith("/regenerate"))
-        bucket_key = f"{client_ip}:{'chat' if is_chat else 'default'}"
-        max_requests = API_CHAT_RATE_LIMIT_MAX_REQUESTS if is_chat else API_RATE_LIMIT_MAX_REQUESTS
-        async with _rate_limit_lock:
-            now = monotonic()
-            # Buckets are ordered by their last accepted request. Each idle
-            # bucket is visited once on expiry, regardless of its client's IP.
-            while _rate_limit_buckets:
-                oldest = next(iter(_rate_limit_buckets.values()))
-                if now - oldest[-1] < API_RATE_LIMIT_WINDOW_SECONDS:
-                    break
-                _rate_limit_buckets.popitem(last=False)
-            bucket = _rate_limit_buckets.setdefault(bucket_key, deque())
-            while bucket and (now - bucket[0]) >= API_RATE_LIMIT_WINDOW_SECONDS:
-                bucket.popleft()
+        owner = owner_from_token(request.headers.get('x-user-token'))
+        identity = f'owner:{owner}' if owner else f'ip:{_get_client_ip(request)}'
+        is_chat = request.method == 'POST' and (
+            path in _CHAT_ENDPOINTS or (path.startswith('/director/sessions/') and path.endswith('/regenerate'))
+        )
+        group = 'chat' if is_chat else 'default'
+        # Anonymous chat requests still receive IP throttling and route authentication.
+        # They cannot run a model or reserve another browser's generation capacity.
+        needs_slot = is_chat and owner is not None
+        global_group = 'chat' if needs_slot else 'default'
+        now = monotonic()
+        window = API_RATE_LIMIT_WINDOW_SECONDS
+        while client_buckets and next(iter(client_buckets.values()))[-1] <= now - window:
+            client_buckets.popitem(last=False)
+        key = (identity, group)
+        bucket = client_buckets.get(key)
+        if bucket is None:
+            bucket = deque()
+        total = global_buckets[global_group]
+        retry = _retry_after(bucket, now, window, client_limits[group])
+        total_retry = _retry_after(total, now, window, global_limits[global_group])
+        limit_scope = 'client'
+        if total_retry > retry:
+            retry, limit_scope = total_retry, 'global_rate'
+        if not retry and needs_slot and active_chats >= max_active_chats:
+            retry, limit_scope = 1, 'global_concurrency'
+        if retry:
+            logger.warning(
+                'API rate limited path=%s bucket=%s limit_scope=%s client_key=%s window_seconds=%s retry_after=%s',
+                path, group, limit_scope, hashlib.sha256(identity.encode()).hexdigest()[:12], window, retry,
+            )
+            return JSONResponse(
+                status_code=429,
+                content={'detail': f'Rate limit exceeded for {path}. Please retry later.',
+                         'retry_after': retry, 'limit_scope': limit_scope},
+                headers={'Retry-After': str(retry), 'Cache-Control': 'no-store'},
+            ), False
 
-            if len(bucket) >= max_requests:
-                retry_after = max(1, ceil(API_RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])))
-                logger.warning(
-                    "API rate limited path=%s bucket=%s client_key=%s limit=%s window_seconds=%s retry_after=%s",
-                    path, 'chat' if is_chat else 'default',
-                    hashlib.sha256(client_ip.encode()).hexdigest()[:12],
-                    max_requests, API_RATE_LIMIT_WINDOW_SECONDS, retry_after,
-                )
-                return JSONResponse(
-                    status_code=429,
-                    content={
-                        "detail": f"Rate limit exceeded for {path}. Please retry later.",
-                        "retry_after": retry_after,
-                    },
-                    headers={"Retry-After": str(retry_after)},
-                )
-
-            bucket.append(now)
-            _rate_limit_buckets.move_to_end(bucket_key)
-
-        return None
+        bucket.append(now)
+        client_buckets[key] = bucket
+        client_buckets.move_to_end(key)
+        total.append(now)
+        if needs_slot:
+            active_chats += 1
+        return None, needs_slot
 
     class APIProtectionMiddleware:
         """Pure ASGI: a disconnected upload may finish without a response.
@@ -113,6 +131,7 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
             self.app = app
 
         async def __call__(self, scope, receive, send):
+            nonlocal active_chats
             if scope['type'] != 'http':
                 return await self.app(scope, receive, send)
             request = Request(scope)
@@ -121,7 +140,7 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
                 if not hmac.compare_digest(provided_key.encode(), API_ACCESS_KEY.encode()):
                     response = JSONResponse(status_code=401, content={"detail": "Invalid or missing API key."})
                     return await response(scope, receive, send)
-            limited = await _check_rate_limit(request)
+            limited, holds_chat_slot = admit(request)
             if limited is not None:
                 return await limited(scope, receive, send)
 
@@ -153,6 +172,8 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
                 cancelled = True
                 raise
             finally:
+                if holds_chat_slot:
+                    active_chats -= 1
                 if not completed and (disconnected or cancelled):
                     logger.info(
                         "HTTP request cancelled request_id=%s method=%s path=%s reason=%s response_started=%s elapsed_ms=%s",

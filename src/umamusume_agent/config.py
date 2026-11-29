@@ -141,6 +141,9 @@ class Config:
     API_RATE_LIMIT_WINDOW_SECONDS: int = int(os.getenv("API_RATE_LIMIT_WINDOW_SECONDS", "60"))
     API_RATE_LIMIT_MAX_REQUESTS: int = int(os.getenv("API_RATE_LIMIT_MAX_REQUESTS", "60"))
     API_CHAT_RATE_LIMIT_MAX_REQUESTS: int = int(os.getenv("API_CHAT_RATE_LIMIT_MAX_REQUESTS", "12"))
+    API_GLOBAL_RATE_LIMIT_MAX_REQUESTS: int = int(os.getenv("API_GLOBAL_RATE_LIMIT_MAX_REQUESTS", "600"))
+    API_GLOBAL_CHAT_RATE_LIMIT_MAX_REQUESTS: int = int(os.getenv("API_GLOBAL_CHAT_RATE_LIMIT_MAX_REQUESTS", "120"))
+    API_GLOBAL_CHAT_MAX_CONCURRENCY: int = int(os.getenv("API_GLOBAL_CHAT_MAX_CONCURRENCY", "8"))
     ENABLE_TTS: bool = _env_bool("ENABLE_TTS", False)
 
     # ================== TTS Settings (CosyVoice) ==================

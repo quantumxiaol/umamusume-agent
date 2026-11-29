@@ -31,17 +31,94 @@ class HttpMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         buckets = OrderedDict()
         with patch('umamusume_agent.server.middleware.OrderedDict', return_value=buckets):
             app, _, first = self.make_app(API_RATE_LIMIT_ENABLED=True, API_RATE_LIMIT_MAX_REQUESTS=1)
+        del first.headers['X-User-Token']
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('192.0.2.20', 80)),
                                      base_url='http://test') as second:
             with patch('umamusume_agent.server.middleware.monotonic', return_value=100) as clock:
                 self.assertEqual((await first.get('/characters', headers={'X-Forwarded-For': '192.0.2.1'})).status_code, 200)
-                self.assertEqual((await first.get('/characters', headers={'X-Forwarded-For': '192.0.2.2'})).status_code, 429)
+                invalid = {'X-Forwarded-For': '192.0.2.2', 'X-User-Token': 'invalid'}
+                self.assertEqual((await first.get('/characters', headers=invalid)).status_code, 429)
                 clock.return_value = 159
                 self.assertEqual((await second.get('/characters')).status_code, 200)
                 self.assertEqual(len(buckets), 2)
                 clock.return_value = 161
                 self.assertEqual((await second.get('/characters')).status_code, 429)
-                self.assertEqual(list(buckets), ['192.0.2.20:default'])
+                self.assertEqual(list(buckets), [('ip:192.0.2.20', 'default')])
+
+    async def test_browsers_at_one_gateway_have_separate_limits_and_keep_them_when_ip_changes(self):
+        app, _, client = self.make_app(API_RATE_LIMIT_ENABLED=True, API_RATE_LIMIT_MAX_REQUESTS=1,
+                                       API_CHAT_RATE_LIMIT_MAX_REQUESTS=1)
+        for auth, owner in [(fixtures.AUTH_A, fixtures.USER_A), (fixtures.AUTH_B, fixtures.USER_B)]:
+            session = await self.load_session(client, owner)
+            body = {'session_id': session['session_id'], 'message': '你好'}
+            self.assertEqual((await client.post('/chat', headers=auth, json=body)).status_code, 200)
+            for denied in [await client.get('/sessions', headers=auth),
+                           await client.post('/director/turn', headers=auth, json={})]:
+                self.assertEqual(denied.status_code, 429)
+                self.assertEqual(denied.json()['limit_scope'], 'client')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=('192.0.2.30', 80)),
+                                     base_url='http://test', headers=fixtures.AUTH_A) as moved:
+            self.assertEqual((await moved.get('/sessions')).status_code, 429)
+
+    async def test_global_windows_are_shared_and_rate_rejections_do_not_charge_other_browsers(self):
+        _, _, client = self.make_app(API_RATE_LIMIT_ENABLED=True, API_RATE_LIMIT_MAX_REQUESTS=5,
+                                     API_GLOBAL_RATE_LIMIT_MAX_REQUESTS=3, API_CHAT_RATE_LIMIT_MAX_REQUESTS=1,
+                                     API_GLOBAL_CHAT_RATE_LIMIT_MAX_REQUESTS=1)
+        with patch('umamusume_agent.server.middleware.monotonic', return_value=100) as clock:
+            a = await self.load_session(client)
+            b = await self.load_session(client, fixtures.USER_B)
+            first = {'session_id': a['session_id'], 'message': '早上好'}
+            second = {'session_id': b['session_id'], 'message': '晚上好'}
+            self.assertEqual((await client.post('/chat', json=first)).status_code, 200)
+            clock.return_value = 159.1
+            denied = await client.post('/chat_stream', headers=fixtures.AUTH_B, json=second)
+            self.assertEqual(denied.status_code, 429)
+            self.assertEqual(denied.json()['limit_scope'], 'global_rate')
+            self.assertEqual(denied.headers['retry-after'], '1')
+            listing = await client.get('/sessions', headers={**fixtures.AUTH_B, 'Origin': 'https://pages.test'})
+            self.assertEqual(listing.status_code, 200)
+            self.assert_cors(listing)
+            ordinary = await client.get('/characters')
+            self.assertEqual(ordinary.status_code, 429)
+            self.assertEqual(ordinary.json()['limit_scope'], 'global_rate')
+            clock.return_value = 160
+            self.assertEqual((await client.post('/chat', headers=fixtures.AUTH_B, json=second)).status_code, 200)
+            self.assertEqual((await client.get('/characters')).status_code, 200)
+
+    async def test_missing_credentials_do_not_reserve_global_generation_capacity(self):
+        app, _, client = self.make_app(API_RATE_LIMIT_ENABLED=True, API_GLOBAL_CHAT_RATE_LIMIT_MAX_REQUESTS=1)
+        session = await self.load_session(client)
+        body = {'session_id': session['session_id'], 'message': '早上好'}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as anonymous:
+            self.assertEqual((await anonymous.post('/chat', json=body)).status_code, 401)
+        self.assertEqual((await client.post('/chat', json=body)).status_code, 200)
+
+    async def test_full_stream_holds_one_slot_until_cancel_and_rejections_do_not_use_quota(self):
+        _, services, client = self.make_app(API_RATE_LIMIT_ENABLED=True, API_GLOBAL_CHAT_MAX_CONCURRENCY=1,
+                                            API_GLOBAL_CHAT_RATE_LIMIT_MAX_REQUESTS=2, API_CHAT_RATE_LIMIT_MAX_REQUESTS=1)
+        a = await self.load_session(client)
+        b = await self.load_session(client, fixtures.USER_B)
+        started = asyncio.Event()
+
+        async def pending_model(**_kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(services.character_runtime.llm_client.chat.completions, 'create', pending_model):
+            stream = asyncio.create_task(client.post('/chat_stream', json={'session_id': a['session_id'], 'message': '你好'}))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                denied = await client.post('/stage/turn', headers=fixtures.AUTH_B, json={})
+                self.assertEqual(denied.status_code, 429)
+                self.assertEqual(denied.json()['limit_scope'], 'global_concurrency')
+                self.assertEqual(denied.headers['retry-after'], '1')
+                self.assertEqual((await client.get('/sessions', headers=fixtures.AUTH_B)).status_code, 200)
+            finally:
+                stream.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await stream
+        accepted = await client.post('/chat', headers=fixtures.AUTH_B, json={'session_id': b['session_id'], 'message': '继续'})
+        self.assertEqual(accepted.status_code, 200, accepted.text)
 
     async def test_cross_origin_auth_rate_limit_validation_and_size_errors(self):
         _, _, auth = self.make_app('auth', API_ACCESS_KEY='secret')

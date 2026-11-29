@@ -175,8 +175,11 @@ HF 镜像会复制并读取 `.env.template`，无需配齐这些 Variables；已
 | `API_ACCESS_KEY` | 空 | 可选 `X-API-Key` 软门槛 |
 | `API_RATE_LIMIT_ENABLED` | `true` | 启用内存限流 |
 | `API_RATE_LIMIT_WINDOW_SECONDS` | `60` | 时间窗口 |
-| `API_RATE_LIMIT_MAX_REQUESTS` | `60` | 普通 API 每 IP 窗口上限 |
-| `API_CHAT_RATE_LIMIT_MAX_REQUESTS` | `12` | 对话 API 每 IP 窗口上限 |
+| `API_RATE_LIMIT_MAX_REQUESTS` | `60` | 每个浏览器在一个窗口内的普通请求上限 |
+| `API_CHAT_RATE_LIMIT_MAX_REQUESTS` | `12` | 每个浏览器在一个窗口内的生成请求上限 |
+| `API_GLOBAL_RATE_LIMIT_MAX_REQUESTS` | `600` | 单进程每个窗口的普通请求总上限，含匿名请求 |
+| `API_GLOBAL_CHAT_RATE_LIMIT_MAX_REQUESTS` | `120` | 单进程每个窗口的生成请求总上限 |
+| `API_GLOBAL_CHAT_MAX_CONCURRENCY` | `8` | 单进程同时处理的生成请求上限，含仍在输出的流 |
 
 `API_ACCESS_KEY` 会被 Pages 前端以 `VITE_API_ACCESS_KEY` 发送，因而无法对浏览器用户
 保密，只适合轻量防护。
@@ -186,17 +189,20 @@ HF 镜像会复制并读取 `.env.template`，无需配齐这些 Variables；已
 客户端可在创建会话时省略 UUID，使用响应中的值。凭据仅随请求头发送。CLI 按服务器和本机
 档案保存凭据，也可用 `UMAMUSUME_USER_TOKEN` 指定。Python SDK 可通过 `user_token=` 复用身份。
 
-限流读取 Uvicorn 提供的客户端地址。反向代理部署可在 `FORWARDED_ALLOW_IPS` 中列出
-受信代理的实际 IP，使 Uvicorn 解析代理转发的客户端地址。未配置受信代理时，经同一代理
-进入的用户会共享该代理的限额。
+带有效格式凭据的请求按派生的浏览器 UUID 计数。同一浏览器的标签页共用额度，同一 HF 网关下的不同浏览器各有自己的额度。
+缺失或格式无效的凭据按 Uvicorn 提供的客户端 IP 计数，私人接口继续检查凭据。前端启动时的匿名能力探测也使用 IP 额度。
+如需区分同一反向代理后的匿名访问，可以用 `FORWARDED_ALLOW_IPS` 指定可信代理。[Uvicorn 代理设置](https://uvicorn.dev/settings/#http)
+
+单聊、导演、Stage 的生成请求和导演回复重生成共用生成限额。总量按通过限流的 HTTP 请求计数，一次请求中的多次模型调用仍按供应商的实际用量计费。
+流式响应结束、报错或取消时会释放并发名额。多进程或多副本部署时每个进程独立计数。
 
 触发限流返回 `429`，JSON 的 `retry_after` 与响应头 `Retry-After` 表示需要等待的秒数。
 Pages 和本地前端会显示倒计时，并在当前页面中暂停同类请求；普通 API 与对话 API
 分别等待，不进行高频轮询或自动重发。等待结束后由用户手动重试，未发送的对话输入保留。
 跨域处理覆盖鉴权、限流、上传校验及服务器错误响应，前端可以读取真实状态和等待时间。
 
-服务端的 `API rate limited` 日志包含限流分组、窗口、等待秒数与匿名化客户端标识，
-可辅助核查代理 IP 是否导致多个请求共用额度；不应根据 HF 的 `10.16.x.x` 访问日志判断用户数。
+429 响应和 `API rate limited` 日志中的 `limit_scope` 区分个人额度（`client`）、进程总速率（`global_rate`）和生成并发（`global_concurrency`）。
+并发已满时，`Retry-After: 1` 提示稍后重试，实际恢复时间取决于正在处理的请求。
 `HTTP request cancelled` 区分已观察到的客户端断开和任务取消；`LLM request cancelled`
 通过 `call_id` 和 `http_request_id` 关联调用，取消时未收到的供应商用量标记为 `unknown`，
 不代表模型未计费。日志不记录对话原文、请求体或 API Key。
