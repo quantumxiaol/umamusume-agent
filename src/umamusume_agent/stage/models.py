@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -65,7 +65,21 @@ class LiveStageContext(BaseModel):
     travel_destinations: list[StageTravelDestination] = Field(default_factory=list)
 
 
+StageActionType = Literal[
+    "actor.move_to", "actor.travel_to_scene", "actor.approach", "actor.follow",
+    "actor.stop_follow", "actor.face", "actor.face_actor", "actor.stop", "dialogue.say",
+]
+ACTION_TYPES = get_args(StageActionType)
+
+
+class ActionResult(BaseModel):
+    action_id: str = Field(min_length=1, max_length=128)
+    status: Literal["completed", "blocked", "interrupted", "failed"]
+    reason: str = Field(default="", max_length=240)
+
+
 class CreateStageSessionRequest(BaseModel):
+    player_character_name: str | None = Field(default=None, min_length=1, max_length=128)
     template_id: str | None = None
     custom_scene: CustomSceneDefinition | None = None
     story_outline: str = ""
@@ -73,7 +87,17 @@ class CreateStageSessionRequest(BaseModel):
     user_uuid: str | None = None
 
 
+class RecoverStageSessionRequest(CreateStageSessionRequest):
+    """Resume confirmed game facts in a new session, never import model commands."""
+
+    confirmed_context: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+
+
 class StageTurnRequest(BaseModel):
+    client_turn_id: str | None = Field(default=None, max_length=128, pattern=r"^[a-zA-Z0-9._:-]+$")
+    world_revision: int | None = Field(default=None, ge=0, strict=True)
+    allowed_actions: list[StageActionType] | None = Field(default=None, max_length=len(ACTION_TYPES))
+    action_results: list[ActionResult] = Field(default_factory=list, max_length=32)
     session_id: str
     user_uuid: str
     events: list[DialogueInputEvent]
@@ -84,6 +108,12 @@ class StageTurnRequest(BaseModel):
     @model_validator(mode="after")
     def check_input_size(self):
         validate_input_batch([event.content for event in self.events])
+        if self.allowed_actions is not None and len(set(self.allowed_actions)) != len(self.allowed_actions):
+            raise ValueError("allowed_actions 中有重复动作")
+        if len({r.action_id for r in self.action_results}) != len(self.action_results):
+            raise ValueError("同一动作只能提交一次回执")
+        if not self.events and not self.action_results:
+            raise ValueError("至少需要一条事件或动作回执")
         return self
 
 

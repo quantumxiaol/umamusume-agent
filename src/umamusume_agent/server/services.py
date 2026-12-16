@@ -19,6 +19,7 @@ from ..director.templates import SceneTemplateRepository
 from ..llm_usage import DeepSeekUsageTracker
 from ..legacy_history import PRIVATE_HISTORY
 from ..stage import StageDirectorContextBuilder, StageSceneService
+from ..stage.context import StageCharacterContextBuilder
 from ..tts import TTSMCPClient, TTSMCPConfig, VoiceService
 from .sessions import DialogueSessionStore
 
@@ -109,15 +110,17 @@ def build_services(
     )
     common = dict(
         character_manager=character_manager, character_runtime=character_runtime,
-        template_repository=templates, character_context_builder=character_scene_builder,
-        history_dir=director_history_dir, max_participants=settings.DIRECTOR_MAX_PARTICIPANTS,
+        template_repository=templates, max_participants=settings.DIRECTOR_MAX_PARTICIPANTS,
     )
     director_service = DirectorService(
         **common, director_runtime=director_runtime,
         director_context_builder=director_builder,
+        character_context_builder=character_scene_builder, history_dir=director_history_dir,
     )
     stage_director_service = DirectorService(
         **common, director_runtime=stage_runtime,
+        character_context_builder=StageCharacterContextBuilder(settings=settings),
+        history_dir=Path(settings.DIRECTOR_HISTORY_DIRECTORY) / "stage" / PRIVATE_HISTORY,
         director_context_builder=stage_builder,
     )
     return ServerServices(

@@ -86,6 +86,12 @@ class DirectorService:
         )
 
     @staticmethod
+    def _stage_action_options(stage_context: dict | None) -> dict:
+        if stage_context is None or "allowed_actions" not in stage_context:
+            return {}
+        return {"allowed_stage_action_types": set(stage_context["allowed_actions"])}
+
+    @staticmethod
     def _stage_anchor_ids(stage_context: dict | None) -> set[str] | None:
         if stage_context is None:
             return None
@@ -145,6 +151,7 @@ class DirectorService:
         character_names: list[str],
         custom_scene: CustomSceneDefinition | None = None,
         story_outline: str = "",
+        stage_player: ActorRef | None = None,
     ) -> SceneSession:
         normalized_names = [name.strip() for name in character_names if name.strip()]
         if not normalized_names:
@@ -167,7 +174,9 @@ class DirectorService:
             template_id=template_id,
             custom_scene=custom_scene,
         )
-        player = default_player_actor()
+        if stage_player is not None and stage_player.character_id in seen_ids:
+            raise ValueError("Stage 玩家不能同时作为受控角色参加")
+        player = stage_player or default_player_actor()
         participants = [ActorInstance(actor=player, position="场景内")]
         character_map = {}
         for character in characters:
@@ -436,6 +445,7 @@ class DirectorService:
                     fallback_actor_ids=list(dict.fromkeys(fallback_actor_ids)),
                     allowed_anchor_ids=self._stage_anchor_ids(stage_context),
                     allowed_stage_actor_ids=allowed_stage_actor_ids,
+                    **self._stage_action_options(stage_context),
                     allowed_stage_target_actor_ids=self._stage_actor_ids(stage_context),
                     remote_stage_actor_ids=remote_stage_actor_ids,
                     allowed_travel_destinations=self._stage_travel_destinations(
@@ -671,8 +681,8 @@ class DirectorService:
             )
             actor = participant.actor
             intent = (
-                "直接回应训练员最新输入；若其中包含行动要求，"
-                "在语言动作和对白中自然体现，不要替训练员发言。"
+                f"直接回应玩家（{session.player.display_name}）的最新输入。"
+                "行动要求可以表达意愿，等待游戏确认实际结果。不要替玩家发言。"
             )
             session.append_event(
                 SceneEvent(
@@ -751,6 +761,7 @@ class DirectorService:
                     fallback_actor_ids=[],
                     allowed_anchor_ids=self._stage_anchor_ids(stage_context),
                     allowed_stage_actor_ids=allowed_stage_actor_ids,
+                    **self._stage_action_options(stage_context),
                     allowed_stage_target_actor_ids=self._stage_actor_ids(stage_context),
                     remote_stage_actor_ids=remote_stage_actor_ids,
                     allowed_travel_destinations=self._stage_travel_destinations(

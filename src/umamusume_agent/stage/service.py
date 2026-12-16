@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..dialogue.models import DialogueInputEvent
+from ..dialogue.models import ActorRef, DialogueInputEvent
 from ..director.models import SceneEvent
 from ..director.service import DirectorService
 from ..director.session import SceneSession
 from .models import (
     AgentStageAction,
+    CreateStageSessionRequest,
     LiveStageContext,
+    StageActionType,
     StageActorBinding,
     StageDialogueAction,
 )
@@ -26,6 +28,25 @@ class StageSceneService:
     def __init__(self, director_service: DirectorService):
         self.director_service = director_service
 
+    async def create_session(
+        self, owner: str, request: CreateStageSessionRequest,
+    ) -> SceneSession:
+        player = None
+        if request.player_character_name is not None:
+            name = request.player_character_name.strip()
+            if not name:
+                raise ValueError("玩家角色名不能为空")
+            character = await self.director_service.character_manager.load_character(name)
+            player = ActorRef(
+                actor_id="player", actor_type="umamusume", role_in_scene="player",
+                character_id=character.id, display_name=character.name_zh,
+            )
+        return await self.director_service.create_session(
+            user_uuid=owner, template_id=request.template_id,
+            custom_scene=request.custom_scene, character_names=request.character_names,
+            story_outline=request.story_outline, stage_player=player,
+        )
+
     async def execute_turn(
         self,
         session: SceneSession,
@@ -33,6 +54,7 @@ class StageSceneService:
         *,
         live_stage: LiveStageContext,
         actor_bindings: list[StageActorBinding],
+        allowed_actions: list[StageActionType] | None = None,
     ) -> StageTurnResult:
         binding_by_agent = self._validate_bindings(
             session,
@@ -40,12 +62,25 @@ class StageSceneService:
             live_stage=live_stage,
             actor_bindings=actor_bindings,
         )
+        # Do not allow a browser-supplied speaker to change the session identity.
+        def canonical_event(item: DialogueInputEvent) -> DialogueInputEvent:
+            if not item.speaker:
+                return item
+            if item.speaker.actor_id == session.player.actor_id:
+                return item.model_copy(update={"speaker": session.player})
+            if item.speaker.actor_id == "narrator":
+                return item.model_copy(update={"speaker": self.director_service._narrator_actor()})
+            raise ValueError("Stage 输入事件的发言人只能是玩家或环境")
+
+        input_events = [canonical_event(item) for item in input_events]
         allowed_stage_actor_ids = {
             binding.stage_actor_id for binding in actor_bindings
         }
         live_stage_actor_ids = {actor.actor_id for actor in live_stage.actors}
         remote_stage_actor_ids = allowed_stage_actor_ids - live_stage_actor_ids
         stage_context = live_stage.model_dump(mode="json")
+        if allowed_actions is not None:
+            stage_context["allowed_actions"] = allowed_actions
         stage_context["actor_bindings"] = [
             binding.model_dump(mode="json") for binding in actor_bindings
         ]
@@ -55,7 +90,7 @@ class StageSceneService:
             if actor.control_owner == "player"
         ]
         if len(player_stage_ids) != 1:
-            raise ValueError("单角色 Stage 当前要求 live_stage 中恰好有一个 player")
+            raise ValueError("Stage 当前要求 live_stage 中恰好有一个 player")
         stage_context["logical_actor_bindings"] = [
             {
                 "logical_actor_id": session.player.actor_id,
@@ -107,6 +142,15 @@ class StageSceneService:
                     text=event.dialogue.strip(),
                 )
             )
+        if allowed_actions is not None:
+            slots = {a.id: a.available_slots for a in live_stage.anchors}
+            actions = [
+                a for a in actions
+                if a.type in allowed_actions and a.actor_id in allowed_stage_actor_ids
+                and (a.type != "actor.move_to" or (
+                    a.anchor_id in slots and (not a.slot_id or a.slot_id in slots[a.anchor_id])
+                ))
+            ]
         return StageTurnResult(events=events, actions=actions)
 
     @staticmethod
@@ -123,6 +167,13 @@ class StageSceneService:
             actor.actor_id: actor
             for actor in live_stage.actors
         }
+        if len({anchor.id for anchor in live_stage.anchors}) != len(live_stage.anchors):
+            raise ValueError("舞台锚点 ID 重复")
+        if len(stage_actors) != len(live_stage.actors):
+            raise ValueError("舞台角色 ID 重复")
+        remote_ids = {actor.actor_id for actor in live_stage.remote_actors}
+        if len(remote_ids) != len(live_stage.remote_actors) or remote_ids.intersection(stage_actors):
+            raise ValueError("远程舞台角色 ID 冲突")
         for binding in actor_bindings:
             if binding.agent_actor_id in binding_by_agent:
                 raise ValueError(f"重复 Agent 角色绑定: {binding.agent_actor_id}")
@@ -157,7 +208,7 @@ class StageSceneService:
 
         required_agent_ids: set[str] = set()
         for event in input_events:
-            if event.target_actor_ids is None:
+            if not event.target_actor_ids:
                 required_agent_ids.update(session.character_actor_ids)
             else:
                 required_agent_ids.update(event.target_actor_ids)

@@ -71,6 +71,7 @@ class DirectorRuntime:
         allowed_stage_target_actor_ids: set[str] | None,
         remote_stage_actor_ids: set[str] | None = None,
         allowed_travel_destinations: dict[str, set[str]] | None = None,
+        allowed_stage_action_types: set[str] | None = None,
     ) -> DirectorPlan:
         speakers: list[DirectorSpeakerPlan] = []
         seen: set[str] = set()
@@ -106,6 +107,9 @@ class DirectorRuntime:
             and self.max_stage_actions > 0
         ):
             for action in plan.stage_actions:
+                # Unsupported proposals must not consume the browser's action budget.
+                if allowed_stage_action_types is not None and action.type not in allowed_stage_action_types:
+                    continue
                 actor_id = action.actor_id.strip()
                 if (
                     not actor_id
@@ -269,6 +273,7 @@ class DirectorRuntime:
         allowed_stage_target_actor_ids: set[str] | None = None,
         remote_stage_actor_ids: set[str] | None = None,
         allowed_travel_destinations: dict[str, set[str]] | None = None,
+        allowed_stage_action_types: set[str] | None = None,
         require_speaker: bool = True,
     ) -> DirectorPlan:
         attempts = max(0, int(self.settings.DIRECTOR_JSON_REPAIR_ATTEMPTS)) + 1
@@ -309,6 +314,7 @@ class DirectorRuntime:
                     allowed_stage_target_actor_ids=allowed_stage_target_actor_ids,
                     remote_stage_actor_ids=remote_stage_actor_ids,
                     allowed_travel_destinations=allowed_travel_destinations,
+                    allowed_stage_action_types=allowed_stage_action_types,
                 )
                 if require_speaker and not sanitized.speakers:
                     fallback = self._fallback_plan(
