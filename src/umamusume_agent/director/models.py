@@ -103,6 +103,13 @@ class DirectorSpeakerPlan(BaseModel):
     intent: str
 
 
+class DirectorInviteAction(BaseModel):
+    type: Literal["activity.invite"]
+    actor_id: str
+    # Unknown choices are discarded by Stage without losing the rest of a plan.
+    kind: str
+
+
 class DirectorMoveAction(BaseModel):
     type: Literal["actor.move_to"]
     actor_id: str
@@ -161,7 +168,8 @@ DirectorStageAction = Annotated[
     | DirectorFollowAction
     | DirectorStopFollowAction
     | DirectorStopAction
-    | DirectorTravelAction,
+    | DirectorTravelAction
+    | DirectorInviteAction,
     Field(discriminator="type"),
 ]
 

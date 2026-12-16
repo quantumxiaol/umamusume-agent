@@ -79,6 +79,8 @@ class StageSceneService:
         live_stage_actor_ids = {actor.actor_id for actor in live_stage.actors}
         remote_stage_actor_ids = allowed_stage_actor_ids - live_stage_actor_ids
         stage_context = live_stage.model_dump(mode="json")
+        if "activity.invite" not in (allowed_actions or []):
+            stage_context.pop("invitation_options", None)
         if allowed_actions is not None:
             stage_context["allowed_actions"] = allowed_actions
         stage_context["actor_bindings"] = [
@@ -151,6 +153,19 @@ class StageSceneService:
                     a.anchor_id in slots and (not a.slot_id or a.slot_id in slots[a.anchor_id])
                 ))
             ]
+        # Even a custom director may only offer one of this client's choices.
+        # An invite must be grounded in an actual line from the same local actor.
+        speakers = {a.actor_id for a in actions if a.type == "dialogue.say"}
+        choices = {option.kind for option in live_stage.invitation_options}
+        invitation = next((
+            a for a in actions if a.type == "activity.invite"
+            and "activity.invite" in (allowed_actions or [])
+            and a.actor_id in speakers and a.actor_id not in remote_stage_actor_ids
+            and a.kind in choices
+        ), None)
+        actions = [a for a in actions if a.type != "activity.invite"]
+        if invitation is not None:
+            actions.insert(0, invitation)
         return StageTurnResult(events=events, actions=actions)
 
     @staticmethod

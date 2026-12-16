@@ -13,6 +13,7 @@ from .models import (
     DirectorFaceAction,
     DirectorFaceActorAction,
     DirectorFollowAction,
+    DirectorInviteAction,
     DirectorMoveAction,
     DirectorPlan,
     DirectorSpeakerPlan,
@@ -72,6 +73,7 @@ class DirectorRuntime:
         remote_stage_actor_ids: set[str] | None = None,
         allowed_travel_destinations: dict[str, set[str]] | None = None,
         allowed_stage_action_types: set[str] | None = None,
+        invitation_kinds: set[str] | None = None,
     ) -> DirectorPlan:
         speakers: list[DirectorSpeakerPlan] = []
         seen: set[str] = set()
@@ -125,7 +127,17 @@ class DirectorRuntime:
                     ),
                 ):
                     continue
-                if isinstance(action, DirectorMoveAction):
+                if isinstance(action, DirectorInviteAction):
+                    if (
+                        not allowed_stage_action_types or action.type not in allowed_stage_action_types
+                        or not invitation_kinds or action.kind not in invitation_kinds
+                        or any(isinstance(a, DirectorInviteAction) for a in stage_actions)
+                    ):
+                        continue
+                    stage_actions.append(DirectorInviteAction(
+                        type="activity.invite", actor_id=actor_id, kind=action.kind,
+                    ))
+                elif isinstance(action, DirectorMoveAction):
                     anchor_id = action.anchor_id.strip()
                     if not anchor_id or anchor_id not in allowed_anchor_ids:
                         continue
@@ -274,6 +286,7 @@ class DirectorRuntime:
         remote_stage_actor_ids: set[str] | None = None,
         allowed_travel_destinations: dict[str, set[str]] | None = None,
         allowed_stage_action_types: set[str] | None = None,
+        invitation_kinds: set[str] | None = None,
         require_speaker: bool = True,
     ) -> DirectorPlan:
         attempts = max(0, int(self.settings.DIRECTOR_JSON_REPAIR_ATTEMPTS)) + 1
@@ -315,6 +328,7 @@ class DirectorRuntime:
                     remote_stage_actor_ids=remote_stage_actor_ids,
                     allowed_travel_destinations=allowed_travel_destinations,
                     allowed_stage_action_types=allowed_stage_action_types,
+                    invitation_kinds=invitation_kinds,
                 )
                 if require_speaker and not sanitized.speakers:
                     fallback = self._fallback_plan(

@@ -290,6 +290,64 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         await self.post("/stage/turn", _turn(new["session_id"]))
         self.assertIn("上周一起训练", self.reply.await_args.args[0].messages[-1]["content"])
 
+    async def test_stage_invites_use_the_offered_slot_and_need_player_confirmation(self):
+        caps = (await self.client.get("/stage/capabilities")).json()
+        self.assertEqual(caps["activity_invites"], 1)
+        self.assertIn("activity.invite", caps["action_types"])
+        sid = await self.start()
+        runtime = self.services.stage_director_service.director_runtime
+        del runtime.generate_plan
+        invite = {"type": "activity.invite", "actor_id": "suzuka", "kind": "picnic"}
+        runtime.json_runtime = _FakeJsonRuntime([
+            json.dumps({"stage_actions": [
+                {**invite, "kind": "shopping"}, {**invite, "actor_id": "special-week"},
+                {**invite, "day": 999, "coins": 4000}, invite,
+            ]}),
+            json.dumps({"stage_actions": [invite]}),
+        ])
+        request = _turn(sid, client_turn_id="ask", world_revision=4,
+                        allowed_actions=["activity.invite", "dialogue.say"])
+        option = {"kind": "picnic", "summary": "周六 10 点在公园野餐"}
+        request["live_stage"]["invitation_options"] = [option]
+        first = await self.post("/stage/turn", request)
+        self.assertEqual(await self.post("/stage/turn", request), first)
+        offer, say = first["stage_actions"]
+        self.assertEqual(say["type"], "dialogue.say")
+        action_id = offer["action_id"]
+        self.assertEqual(offer, {**invite, "action_id": action_id})
+        self.assertEqual((await self.snapshot(sid))["pending_actions"], [offer])
+        self.assertIn(option["summary"], runtime.json_runtime.calls[0][0][-1]["content"])
+        follow = _turn(sid, client_turn_id="confirm", world_revision=5,
+                       action_results=[{"action_id": action_id, "status": "completed"}])
+        await self.post("/stage/turn", follow, 409)
+        follow["action_results"][0]["status"] = "accepted"
+        second = await self.post("/stage/turn", follow)
+        self.assertEqual(len(second["stage_actions"]), 1)
+        self.assertEqual(second["stage_actions"][0]["type"], "dialogue.say")
+        self.assertIn("玩家已接受邀约", second["events"][0]["content"])
+        self.assertIn(option["summary"], self.reply.await_args.args[0].messages[-1]["content"])
+        self.assertEqual((await self.snapshot(sid))["pending_actions"], [])
+        await self.post("/stage/turn", {**follow, "client_turn_id": "replay"}, 409)
+
+    async def test_invitation_contract_is_opt_in_and_bound_to_one_partner(self):
+        sid = await self.start()
+        body = _turn(sid, allowed_actions=["activity.invite", "dialogue.say"])
+        await self.post("/stage/turn", body, 422)
+        body.update(client_turn_id="a", world_revision=1)
+        await self.post("/stage/turn", body, 422)
+        opts = [{"kind": "shopping", "summary": "去花店"}]
+        body["live_stage"]["invitation_options"] = opts * 2
+        await self.post("/stage/turn", body, 422)
+        body["live_stage"]["invitation_options"] = opts
+        await self.post("/stage/turn", {**body, "actor_bindings": []}, 422)
+        self.reply.assert_not_awaited()
+        move = (await self.post("/stage/turn", _turn(
+            sid, client_turn_id="m", allowed_actions=["actor.move_to"],
+        )))["stage_actions"][0]
+        await self.post("/stage/turn", _turn(sid, action_results=[
+            {"action_id": move["action_id"], "status": "declined"},
+        ]), 409)
+
     async def test_receipt_cannot_be_transferred_to_another_student(self):
         sid = await self.start(character_names=["无声铃鹿", "东海帝皇"])
         body = _turn(sid, client_turn_id="move", allowed_actions=["actor.move_to"])

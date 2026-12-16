@@ -82,11 +82,17 @@ class TurnLedger:
             if (pending.stage_id != request.live_stage.stage_id
                     or bindings.get(action["actor_id"]) != pending.agent_actor_id):
                 raise StageConflict("动作与当前舞台或角色绑定不匹配")
+            invite = action["type"] == "activity.invite"
+            if (receipt.status in {"accepted", "declined"} and not invite) or (
+                invite and receipt.status == "completed"
+            ):
+                raise StageConflict("邀约确认与动作执行回执不能混用")
             targets.append(pending.agent_actor_id)
             actor = session.characters[pending.agent_actor_id].name_zh
             outcome = {
                 "completed": "已完成", "blocked": "被阻挡",
                 "interrupted": "已中断", "failed": "失败",
+                "accepted": "玩家已接受邀约，活动尚未完成", "declined": "玩家已婉拒邀约",
             }[receipt.status]
             line = f"{actor} {action['type']} {pending.target} {outcome}"
             if receipt.reason:
@@ -141,6 +147,7 @@ class TurnLedger:
                 response["client_turn_id"] = key
                 # Resolve labels now. A receipt may arrive after moving to a different scene.
                 labels = {a.id: a.display_name for a in request.live_stage.anchors}
+                offers = {o.kind: o.summary for o in request.live_stage.invitation_options}
                 for action in actions:
                     if action["type"] == "dialogue.say":
                         continue
@@ -148,6 +155,8 @@ class TurnLedger:
                     target = (labels.get(action.get("anchor_id")) or action.get("anchor_id")
                               or action.get("target_scene_id") or action.get("target_actor_id")
                               or action.get("facing") or "")
+                    if action["type"] == "activity.invite":
+                        target = offers[action["kind"]]
                     issued[action["action_id"]] = _PendingAction(
                         action, request.live_stage.stage_id, bindings[action["actor_id"]], target,
                     )

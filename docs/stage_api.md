@@ -13,6 +13,7 @@
 | `world_revision` | 传入当前游戏版本，收到回包时检查是否还适用 |
 | `allowed_actions` | 限制本轮支持的动作，包含 `dialogue.say` |
 | `action_results` | 为有 ID 的动作提交执行结果 |
+| `activity_invites` | 在单人交谈中展示由玩家确认的活动邀约 |
 | `session_recovery` | 查询当前会话或用游戏存档中的简短前情新建会话 |
 
 从受信任的服务端转发配置的 `X-API-Key`，浏览器使用独立的 `X-User-Token`。不要把访问密钥放进前端构建产物。回合里的 `user_uuid` 取自会话响应。用户令牌不匹配时无法查询或操作别人的会话。
@@ -85,7 +86,28 @@
 
 允许 `completed`、`blocked`、`interrupted`、`failed`。每轮最多 32 条，每条原因最多 240 字符。回执会成为本轮玩家输入前的一条环境事件，合计最多 20 条事件、10000 个字符。只发回执时提供 `events: []`，仍会触发一次模型回合。回执需要同一舞台和原角色绑定。角色已经离开当前区域时，用真实的 `remote_actors` 和对应的 `scene_id` 表示。每个会话至多保留最近 `pending_action_limit` 条待确认动作，默认 64 条。未知、已确认或被淘汰的 ID 返回 409，同一条回执不会重复写入历史。
 
-## 5. 断线和恢复
+## 5. 活动邀约
+
+客户端确认 `activity_invites=1` 且动作表包含 `activity.invite` 后，可在附带回合 ID 和世界版本的一对一交谈中提供可预约时段。游戏决定日期、地点、资格和奖励，模型只能挑选本轮可用的类型。下面是回合中的相关字段，其他信息同前。
+
+```json
+{
+  "allowed_actions": ["dialogue.say", "activity.invite"],
+  "live_stage": {
+    "invitation_options": [
+      {"kind": "practice", "summary": "今天 15:00–18:00 在训练场看台合练"},
+      {"kind": "picnic", "summary": "周六 10:00–15:00 在滑梯公园花亭野餐"},
+      {"kind": "shopping", "summary": "今天 16:00–20:00 在商店街花铺碰面"}
+    ]
+  }
+}
+```
+
+建议在本轮环境事件中同时列出日程供角色参考。导演根据角色对白最多提出一项匹配的邀请。服务仅返回同屏发言角色的 `type`、`actor_id`、`kind` 和 `action_id`。没有可用时段时，从可用动作里移除 `activity.invite`。
+
+游戏展示邀约卡，在玩家确认时再次检查本地日程。下一轮用 `accepted` 或 `declined` 回传玩家决定。离开可以用 `interrupted`，遇到日程冲突用 `blocked`。普通位移动作不能用邀约回执，邀约也不能用 `completed`。接受预约后仍需到场完成活动。
+
+## 6. 断线和恢复
 
 先调用 `GET /stage/sessions/{session_id}` 读取最后提交的公开快照、`world_revision` 和 `pending_actions`。待确认列表用于对账，不能直接重新执行。404 时先查验浏览器身份。若会话确已失效，向 `POST /stage/sessions/recover` 发送创建请求，另加非空 `confirmed_context` 字符串，最多 4000 字符。只写游戏已确认的共同经历。
 

@@ -80,6 +80,7 @@ def create_stage_router(
             "world_revision": 1,
             "allowed_actions": 1,
             "action_results": 1,
+            "activity_invites": 1,
             "session_recovery": 1,
             "replay_window": REPLAY_LIMIT,
             "pending_action_limit": PENDING_LIMIT,

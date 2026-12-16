@@ -89,7 +89,10 @@ class DirectorService:
     def _stage_action_options(stage_context: dict | None) -> dict:
         if stage_context is None or "allowed_actions" not in stage_context:
             return {}
-        return {"allowed_stage_action_types": set(stage_context["allowed_actions"])}
+        options = {"allowed_stage_action_types": set(stage_context["allowed_actions"])}
+        if "activity.invite" in options["allowed_stage_action_types"]:
+            options["invitation_kinds"] = {item["kind"] for item in stage_context.get("invitation_options", [])}
+        return options
 
     @staticmethod
     def _stage_anchor_ids(stage_context: dict | None) -> set[str] | None:
