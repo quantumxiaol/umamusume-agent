@@ -87,6 +87,12 @@
 
 允许 `completed`、`blocked`、`interrupted`、`failed`。每轮最多 32 条，每条原因最多 240 字符。回执会成为本轮玩家输入前的一条环境事件，合计最多 20 条事件、10000 个字符。只发回执时提供 `events: []`，仍会触发一次模型回合。回执需要同一舞台和原角色绑定。角色已经离开当前区域时，用真实的 `remote_actors` 和对应的 `scene_id` 表示。每个会话至多保留最近 `pending_action_limit` 条待确认动作，默认 64 条。未知、已确认或被淘汰的 ID 返回 409，同一条回执不会重复写入历史。
 
+### 结伴同行
+
+校园客户端先检查 `action_types` 是否包含 `actor.follow` 和 `actor.stop_follow`，在 `allowed_actions` 中只提供当前可用的动作。同行目标采用 `live_stage.actors` 中玩家的实际 `actor_id`。跟随距离为 1 至 4 格。收到动作与对白后，客户端先让玩家确认，再更新本地队伍。玩家确认后回传 `completed`，拒绝或关闭用 `interrupted`，日程冲突用 `blocked`。
+
+下次交谈的角色快照包含 `following_actor_id` 和 `follow_distance_tiles`。组队行走、穿过门口、离队与活动结算都在客户端执行，无需逐帧请求。一次自由交谈仍然只绑定当前同学，同行队友由游戏控制。
+
 ## 5. 活动邀约
 
 客户端确认 `activity_invites=1` 且动作表包含 `activity.invite` 后，可在附带回合 ID 和世界版本的一对一交谈中提供可预约时段。游戏决定日期、地点、资格和奖励，模型只能挑选本轮可用的类型。下面是回合中的相关字段，其他信息同前。

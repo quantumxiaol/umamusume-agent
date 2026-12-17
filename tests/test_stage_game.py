@@ -329,6 +329,37 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.snapshot(sid))["pending_actions"], [])
         await self.post("/stage/turn", {**follow, "client_turn_id": "replay"}, 409)
 
+    async def test_follow_and_stop_share_the_players_stage_identity_and_action_receipts(self):
+        caps = (await self.client.get("/stage/capabilities")).json()
+        self.assertTrue({"actor.follow", "actor.stop_follow"}.issubset(caps["action_types"]))
+        sid = await self.start()
+        runtime = self.services.stage_director_service.director_runtime
+        del runtime.generate_plan
+        follow = {"type": "actor.follow", "actor_id": "suzuka",
+                  "target_actor_id": "special-week", "distance_tiles": 2}
+        stop = {"type": "actor.stop_follow", "actor_id": "suzuka"}
+        runtime.json_runtime = _FakeJsonRuntime([
+            json.dumps({"stage_actions": [follow]}), json.dumps({"stage_actions": [stop]}),
+        ])
+        request = _turn(sid, client_turn_id="walk", world_revision=1,
+                        allowed_actions=["actor.follow", "dialogue.say"])
+        request["events"][0]["content"] = "跟我走吧。"
+        result = await self.post("/stage/turn", request)
+        first = result["stage_actions"][0]
+        self.assertEqual(first, {**follow, "action_id": first["action_id"]})
+        request.update(client_turn_id="end", world_revision=2,
+                       allowed_actions=["actor.stop_follow", "dialogue.say"],
+                       action_results=[{"action_id": first["action_id"], "status": "completed"}])
+        request["events"][0]["content"] = "就到这里吧。"
+        request["live_stage"]["actors"][1].update(
+            following_actor_id="special-week", follow_distance_tiles=2,
+        )
+        result = await self.post("/stage/turn", request)
+        self.assertIn("已完成", result["events"][0]["content"])
+        last = result["stage_actions"][0]
+        self.assertEqual(last, {**stop, "action_id": last["action_id"]})
+        self.assertEqual((await self.snapshot(sid))["pending_actions"], [last])
+
     async def test_planner_can_cancel_a_meal_without_rebooking_it(self):
         caps = (await self.client.get("/stage/capabilities")).json()
         self.assertEqual(caps["invitation_planner"], 1)
