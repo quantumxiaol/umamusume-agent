@@ -329,6 +329,33 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.snapshot(sid))["pending_actions"], [])
         await self.post("/stage/turn", {**follow, "client_turn_id": "replay"}, 409)
 
+    async def test_planner_can_cancel_a_meal_without_rebooking_it(self):
+        caps = (await self.client.get("/stage/capabilities")).json()
+        self.assertEqual(caps["invitation_planner"], 1)
+        sid = await self.start()
+        runtime = self.services.stage_director_service.director_runtime
+        del runtime.generate_plan
+        invite = {"type": "activity.invite", "actor_id": "suzuka", "kind": "meal"}
+        runtime.json_runtime = _FakeJsonRuntime([
+            json.dumps({"stage_actions": [invite]}), json.dumps({"stage_actions": []}),
+        ])
+        body = _turn(sid, client_turn_id="meal", world_revision=4,
+                     allowed_actions=["activity.invite", "dialogue.say"])
+        body["live_stage"]["invitation_options"] = [
+            {"kind": "meal", "summary": "取消今天中午食堂午餐", "operation": "cancel"},
+        ]
+        first = await self.post("/stage/turn", body)
+        action = first["stage_actions"][0]
+        self.assertEqual(action["kind"], "meal")
+        self.assertNotIn("operation", action)
+        result = await self.post("/stage/turn", _turn(
+            sid, client_turn_id="accept", world_revision=5,
+            action_results=[{"action_id": action["action_id"], "status": "accepted"}],
+        ))
+        self.assertIn("玩家已确认取消约定", result["events"][0]["content"])
+        body["live_stage"]["invitation_options"][0]["operation"] = "replace_all"
+        await self.post("/stage/turn", body, 422)
+
     async def test_invitation_contract_is_opt_in_and_bound_to_one_partner(self):
         sid = await self.start()
         body = _turn(sid, allowed_actions=["activity.invite", "dialogue.say"])

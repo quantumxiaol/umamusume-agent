@@ -53,11 +53,15 @@ class LiveStagePortal(BaseModel):
     target_spawn_id: str
 
 
-InvitationKind = Literal["practice", "picnic", "shopping"]
+InvitationKind = Literal[
+    "practice", "picnic", "shopping", "meal", "coffee", "study", "research", "swim",
+    "strength", "interview", "review", "prayer", "spectate", "stroll", "visit", "home",
+]
 
 
 class InvitationOption(BaseModel):
     kind: InvitationKind
+    operation: Literal["book", "move", "cancel"] = "book"
     summary: str = Field(min_length=1, max_length=180, pattern=r"\S")
 
 
@@ -67,7 +71,7 @@ class LiveStageContext(BaseModel):
     scene_id: str
     actors: list[LiveStageActor]
     anchors: list[LiveStageAnchor]
-    invitation_options: list[InvitationOption] = Field(default_factory=list, max_length=3)
+    invitation_options: list[InvitationOption] = Field(default_factory=list, max_length=len(get_args(InvitationKind)))
     activity_paths: list[dict] = Field(default_factory=list)
     portals: list[LiveStagePortal] = Field(default_factory=list)
     remote_actors: list[RemoteStageActor] = Field(default_factory=list)

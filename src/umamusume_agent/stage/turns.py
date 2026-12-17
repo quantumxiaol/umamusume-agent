@@ -58,6 +58,7 @@ class _PendingAction:
     stage_id: str
     agent_actor_id: str
     target: str
+    operation: str = ""
 
 
 @dataclass
@@ -94,6 +95,12 @@ class TurnLedger:
                 "interrupted": "已中断", "failed": "失败",
                 "accepted": "玩家已接受邀约，活动尚未完成", "declined": "玩家已婉拒邀约",
             }[receipt.status]
+            if invite and pending.operation in {"move", "cancel"}:
+                choice = "改约" if pending.operation == "move" else "取消约定"
+                if receipt.status == "accepted":
+                    outcome = f"玩家已确认{choice}"
+                elif receipt.status == "declined":
+                    outcome = "玩家选择保留原来的安排"
             line = f"{actor} {action['type']} {pending.target} {outcome}"
             if receipt.reason:
                 line += f"（{receipt.reason}）"
@@ -147,7 +154,7 @@ class TurnLedger:
                 response["client_turn_id"] = key
                 # Resolve labels now. A receipt may arrive after moving to a different scene.
                 labels = {a.id: a.display_name for a in request.live_stage.anchors}
-                offers = {o.kind: o.summary for o in request.live_stage.invitation_options}
+                offers = {o.kind: o for o in request.live_stage.invitation_options}
                 for action in actions:
                     if action["type"] == "dialogue.say":
                         continue
@@ -155,10 +162,12 @@ class TurnLedger:
                     target = (labels.get(action.get("anchor_id")) or action.get("anchor_id")
                               or action.get("target_scene_id") or action.get("target_actor_id")
                               or action.get("facing") or "")
+                    operation = ""
                     if action["type"] == "activity.invite":
-                        target = offers[action["kind"]]
+                        option = offers[action["kind"]]
+                        target, operation = option.summary, option.operation
                     issued[action["action_id"]] = _PendingAction(
-                        action, request.live_stage.stage_id, bindings[action["actor_id"]], target,
+                        action, request.live_stage.stage_id, bindings[action["actor_id"]], target, operation,
                     )
 
             # Publish after all awaited work has succeeded, including the director call.
