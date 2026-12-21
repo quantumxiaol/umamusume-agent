@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import json
 import os
 import shutil
@@ -239,21 +239,30 @@ class SceneHistoryWriter:
         self.template_id = template_id
 
     def append(self, payload: dict[str, Any], *, strict=False) -> None:
-        record = {
-            "timestamp": datetime.now().isoformat(),
-            "session_id": self.session_id,
-            "user_uuid": self.user_uuid,
-            "template_id": self.template_id,
-            **payload,
-        }
+        self.append_many([payload], strict=strict)
+
+    def append_many(self, payloads: list[dict], *, strict: bool = False) -> None:
+        """Keep a buffered turn and its optional checkpoint in one write transaction."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as file:
             offset = file.tell()
             try:
-                file.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+                for payload in payloads:
+                    record = {
+                        "timestamp": datetime.now().isoformat(),
+                        "session_id": self.session_id,
+                        "user_uuid": self.user_uuid,
+                        "template_id": self.template_id,
+                        **payload,
+                    }
+                    file.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
                 file.flush()
                 if strict:
                     os.fsync(file.fileno())
             except Exception:
                 file.truncate(offset)
                 raise
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        # Direct writes are committed when append returns. Stage buffers defer this.
+        callback()

@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -210,6 +210,47 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         await self.post("/stage/turn", {**next_turn, "client_turn_id": "reused"}, 409)
         self.assertEqual(self.plan.await_count, 2)
 
+    async def test_parse_failure_preserves_receipts_and_allows_retry_without_a_second_plan(self):
+        sid = await self.start()
+        first = await self.post("/stage/turn", _turn(sid, client_turn_id="one", world_revision=1,
+                                                      allowed_actions=["actor.move_to"]))
+        move, = first["stage_actions"]
+        body = _turn(sid, client_turn_id="two", world_revision=2,
+                     action_results=[{"action_id": move["action_id"], "status": "completed"}])
+        session = self.services.stage_sessions[USER_A, sid]
+        original = session.history_file.read_bytes()
+        self.reply.side_effect = [StructuredReply(dialogue="系统占位", source_format="parse_error"),
+                                  StructuredReply(dialogue="已经到了。")]
+        await self.post("/stage/turn", body, 502)
+        self.plan.assert_awaited_once()
+        before = await self.snapshot(sid)
+        self.assertEqual(before["world_revision"], 1)
+        self.assertEqual(before["pending_actions"], [move])
+        self.assertEqual(session.history_file.read_bytes(), original)
+        retry = await self.post("/stage/turn", body)
+        self.assertEqual(retry["turn_index"], 2)
+        self.assertEqual(retry, await self.post("/stage/turn", body))
+        self.assertNotIn("系统占位", str(self.reply.await_args.args[0].messages))
+        self.assertNotIn("系统占位", session.history_file.read_text())
+
+    async def test_second_speaker_parse_failure_rolls_back_both_speakers_and_plan(self):
+        sid = await self.start(character_names=["无声铃鹿", "东海帝皇"])
+        body = _turn(sid, client_turn_id="pair")
+        body["actor_bindings"].append({"agent_actor_id": "uma_teio", "stage_actor_id": "teio"})
+        body["live_stage"]["actors"].append(_actor("teio", "agent"))
+        self.plan.return_value = DirectorPlan(speakers=[
+            DirectorSpeakerPlan(actor_id=actor, intent="回应问候") for actor in ("uma_suzuka", "uma_teio")
+        ])
+        self.reply.side_effect = [StructuredReply(dialogue="你好"), StructuredReply(source_format="parse_error", dialogue="错误")]
+        await self.post("/stage/turn", body, 502)
+        session = self.services.stage_sessions[USER_A, sid]
+        self.assertEqual(session.turn_index, 0)
+        self.assertEqual(session.timeline.events, [])
+        for thread in (session.director_thread, *session.actor_threads.values()):
+            self.assertEqual(len(thread.messages), 1)
+        self.reply.side_effect = None
+        self.assertEqual((await self.post("/stage/turn", body))["turn_index"], 1)
+
     async def test_failure_does_not_commit_partial_history_or_consume_retry(self):
         sid = await self.start()
         session = self.services.stage_sessions[USER_A, sid]
@@ -225,6 +266,39 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         result = await self.post("/stage/turn", request)
         self.assertEqual(result["turn_index"], 1)
         self.assertEqual(len((await self.snapshot(sid))["events"]), 2)
+
+    async def test_compaction_draft_survives_model_and_history_failures_until_commit(self):
+        sid = await self.start()
+        session = self.services.stage_sessions[USER_A, sid]
+        compactor = self.services.stage_director_service.compactor
+        settings = compactor.settings
+        settings.DIRECTOR_ROLE_REINJECTION_INTERVAL_REPLIES = 25
+        for i in range(6):
+            await self.post("/stage/turn", _turn(sid, events=[{"content": f"第{i}轮" + "训练场见。" * 600}]))
+        original = session.history_file.read_bytes()
+        settings.DIRECTOR_COMPACTION_TRIGGER_TOKENS = 24000
+        settings.DIRECTOR_COMPACTION_TARGET_TOKENS = 18000
+        settings.DIRECTOR_COMPACTION_MEMORY_TOKENS = 1000
+        settings.DIRECTOR_COMPACTION_KEEP_TURNS = 1
+        settings.DIRECTOR_COMPACTION_ENABLED = True
+        summarize = compactor.runtime.summarize = AsyncMock(return_value="约好在训练场见面。")
+        draft = session.history_file.with_suffix(".compaction.json")
+        body = _turn(sid, client_turn_id="compacted")
+        self.plan.side_effect = RuntimeError("model unavailable")
+        await self.post("/stage/turn", body, 500)
+        self.assertTrue(draft.is_file())
+        self.assertIsNone(session.checkpoint)
+        self.plan.side_effect = None
+        with patch("umamusume_agent.director.history.os.fsync", side_effect=OSError("disk full")):
+            await self.post("/stage/turn", body, 500)
+        self.assertEqual(session.history_file.read_bytes(), original)
+        self.assertTrue(draft.is_file())
+        self.assertEqual(session.turn_index, 6)
+        result = await self.post("/stage/turn", body)
+        self.assertEqual(result["turn_index"], 7)
+        self.assertIn("约好在训练场见面", session.checkpoint.summary)
+        self.assertFalse(draft.exists())
+        summarize.assert_awaited_once()
 
     async def test_unsupported_actions_do_not_use_the_runtime_budget(self):
         sid = await self.start()

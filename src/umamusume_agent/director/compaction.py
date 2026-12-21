@@ -153,12 +153,20 @@ class SceneCompactor:
         projected = self.forecast(session, pending, replacements=memory_threads(session, checkpoint), stage_context=stage_context)
         if projected >= min(high, capacity - reserve):
             raise CompactionError("本次场景压缩未释放足够空间，原文和旧摘要已保留。")
-        # Caller holds session.lock; publish only a complete, durable checkpoint.
+        # Direct sessions write here. Stage commits this record with the rest of the turn.
         session.history.append({"event": "scene_checkpoint", "checkpoint": checkpoint.model_dump(mode="json")}, strict=True)
         apply_memory_threads(session, checkpoint)
         session.checkpoint = checkpoint
         session.checkpoints.append(checkpoint)
-        work.draft.clear()
-        logger.info("Scene compaction committed session_id=%s revision=%s covered_events=%s chunks=%s estimated_tokens=%s",
-                    session.session_id, checkpoint.revision, checkpoint.covered_events, len(chunks), projected)
+
+        # Capture only cleanup and log data. Keeping work or session here would
+        # retain the entire copy-on-write turn through the deferred callback.
+        draft, chunk_count = work.draft, len(chunks)
+
+        def committed():
+            draft.clear()
+            logger.info("Scene compaction committed session_id=%s revision=%s covered_events=%s chunks=%s estimated_tokens=%s",
+                        checkpoint.session_id, checkpoint.revision, checkpoint.covered_events, chunk_count, projected)
+
+        session.history.after_commit(committed)
         await progress("compacted", checkpoint=checkpoint.model_dump(mode="json"), estimated_tokens=projected)

@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException
 from openai import APIConnectionError, APITimeoutError, APIStatusError
 
 from ..director.models import SceneEvent
-from ..director.service import DirectorService
+from ..director.service import DirectorService, StageReplyError
 from ..director.session import SceneSession
 from ..llm_usage import DeepSeekUsageTracker
 from ..stage.models import (
@@ -26,6 +26,8 @@ from .sessions import SceneSessions, live_scene
 
 
 def _translate_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, StageReplyError):
+        return HTTPException(status_code=502, detail="角色回复解析失败，本轮未保存，请重试。")
     if isinstance(exc, APITimeoutError):
         return HTTPException(status_code=504, detail="舞台导演上游模型请求超时")
     if isinstance(exc, APIConnectionError):

@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections import OrderedDict
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
 from ..dialogue.models import DialogueInputEvent
+from ..director.history import SceneHistoryWriter
 from ..director.session import SceneSession
 from ..input_limits import validate_input_batch
 from .models import StageTurnRequest
@@ -28,10 +30,21 @@ class _HistoryBuffer:
     """Do not append a partial turn if either the character or director fails."""
 
     def __init__(self):
-        self.records: list[tuple[dict, bool]] = []
+        self.records: list[dict] = []
+        self.strict = False
+        self.callbacks: list[Callable[[], None]] = []
 
     def append(self, payload: dict, *, strict: bool = False) -> None:
-        self.records.append((payload, strict))
+        self.records.append(payload)
+        self.strict = self.strict or strict
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        self.callbacks.append(callback)
+
+    def commit(self, writer: SceneHistoryWriter) -> None:
+        writer.append_many(self.records, strict=self.strict)
+        for callback in self.callbacks:
+            callback()
 
 
 def _draft(session: SceneSession, history: _HistoryBuffer) -> SceneSession:
@@ -171,8 +184,7 @@ class TurnLedger:
                     )
 
             # Publish after all awaited work has succeeded, including the director call.
-            for record, strict in history.records:
-                session.history.append(record, strict=strict)
+            history.commit(session.history)
             session.timeline = draft.timeline
             session.director_thread = draft.director_thread
             session.actor_threads = draft.actor_threads

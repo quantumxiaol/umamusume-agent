@@ -51,6 +51,10 @@ from .memory import apply_memory_threads, regeneration_messages
 logger = logging.getLogger(__name__)
 
 
+class StageReplyError(RuntimeError):
+    """The character runtime exhausted its retries without a usable Stage reply."""
+
+
 class DirectorService:
     def __init__(
         self,
@@ -533,6 +537,8 @@ class DirectorService:
                     actor_reply_index=thread.reply_count + 1,
                 ), capture_prompt_usage() as usage:
                     reply = await self.character_runtime.generate_reply(context)
+                if stage_context is not None and reply.source_format == "parse_error":
+                    raise StageReplyError()
                 calibrate(thread, context.messages, usage)
                 self.character_context_builder.record_reply(thread, reply)
                 reply_event = session.append_event(
@@ -715,6 +721,8 @@ class DirectorService:
                 actor_reply_index=thread.reply_count + 1,
             ), capture_prompt_usage() as usage:
                 reply = await self.character_runtime.generate_reply(context)
+            if reply.source_format == "parse_error":
+                raise StageReplyError()
             calibrate(thread, context.messages, usage)
             self.character_context_builder.record_reply(thread, reply)
             reply_event = session.append_event(
