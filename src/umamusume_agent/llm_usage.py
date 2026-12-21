@@ -42,8 +42,24 @@ def _token_count(value: Any) -> int | None:
         return None
     try:
         return max(0, int(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def prompt_cache_counts(usage: Any) -> tuple[int | None, int | None, int | None]:
+    """Read input, hit and miss tokens. Unknown cache usage stays unknown in logs."""
+    prompt = _token_count(_read(usage, "prompt_tokens"))
+    hit = _token_count(_read(usage, "prompt_cache_hit_tokens"))
+    miss = _token_count(_read(usage, "prompt_cache_miss_tokens"))
+    if hit is None:
+        details = _read(usage, "prompt_tokens_details") or _read(usage, "input_tokens_details")
+        hit = _token_count(_read(details, "cached_tokens"))
+    if prompt is not None:
+        if hit is None and miss is not None:
+            hit = max(0, prompt - miss)
+        if miss is None and hit is not None:
+            miss = max(0, prompt - hit)
+    return prompt, hit, miss
 
 
 @dataclass(frozen=True)
@@ -148,25 +164,14 @@ class DeepSeekUsageTracker:
         if scope is None or usage is None:
             return
 
-        prompt_tokens = _token_count(_read(usage, "prompt_tokens"))
+        prompt_tokens, cached_tokens, uncached_tokens = prompt_cache_counts(usage)
         completion_tokens = _token_count(_read(usage, "completion_tokens"))
         if prompt_tokens is None or completion_tokens is None:
             return
 
-        prompt_details = (
-            _read(usage, "prompt_tokens_details")
-            or _read(usage, "input_tokens_details")
-        )
-        cached_tokens = _token_count(_read(usage, "prompt_cache_hit_tokens"))
-        if cached_tokens is None and prompt_details is not None:
-            cached_tokens = _token_count(_read(prompt_details, "cached_tokens"))
         cached_tokens = min(prompt_tokens, cached_tokens or 0)
-
-        uncached_tokens = _token_count(
-            _read(usage, "prompt_cache_miss_tokens")
-        )
         if uncached_tokens is None:
-            uncached_tokens = max(0, prompt_tokens - cached_tokens)
+            uncached_tokens = prompt_tokens
 
         completion_details = _read(usage, "completion_tokens_details")
         reasoning_tokens = _token_count(

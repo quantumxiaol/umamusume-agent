@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 from uuid import uuid4
 
+from .llm_usage import prompt_cache_counts
+
 
 logger = logging.getLogger(__name__)
 _request_scope: ContextVar[dict[str, Any]] = ContextVar("llm_request_scope", default={})
@@ -113,6 +115,7 @@ class LLMRequestDiagnostics:
             **parameters, "parameter_hash": parameter_hash,
             "message_count": len(messages),
             "input_chars": sum(size for _, size in fingerprints),
+            "last_message_chars": fingerprints[-1][1] if fingerprints else 0,
             "messages_hash": _digest([digest for digest, _ in fingerprints]),
             "system_count": sum(m.get("role") == "system" for m in messages),
             "system_hash": _digest([m for m in messages if m.get("role") == "system"]),
@@ -133,9 +136,16 @@ class LLMRequestDiagnostics:
     def finish(self, call_id: str | None, response: Any, *, content: str, finish_reason: str) -> None:
         if call_id is None:
             return
+        scope = _request_scope.get()
+        prompt, hit, miss = prompt_cache_counts(getattr(response, "usage", None))
         record = {
             "call_id": call_id,
             "request_id": getattr(response, "id", None),
+            "purpose": scope.get("purpose", "json_completion"),
+            "turn_index": scope.get("turn_index"),
+            "prompt_tokens": prompt,
+            "prompt_cache_hit_tokens": hit,
+            "prompt_cache_miss_tokens": miss,
             "finish_reason": finish_reason,
             "content_chars": len(content),
             "content_empty": not content.strip(),

@@ -15,7 +15,7 @@ from openai import APIStatusError
 
 from ..config import config
 from ..llm_diagnostics import LLMRequestDiagnostics
-from ..llm_usage import DeepSeekUsageTracker
+from ..llm_usage import DeepSeekUsageTracker, prompt_cache_counts
 from .models import CharacterReplyContext
 from .protocol import (
     REGENERATE_JSON_PROMPT,
@@ -115,16 +115,9 @@ class CharacterRuntime:
                 return source.get(key)
             return getattr(source, key, None)
 
-        prompt_tokens = read(usage, "prompt_tokens")
+        prompt_tokens, cached_tokens, _ = prompt_cache_counts(usage)
         observe_prompt_tokens(prompt_tokens)
         completion_tokens = read(usage, "completion_tokens")
-        details = (
-            read(usage, "prompt_tokens_details")
-            or read(usage, "input_tokens_details")
-        )
-        cached_tokens = read(details, "cached_tokens") if details else None
-        if cached_tokens is None:
-            cached_tokens = read(usage, "prompt_cache_hit_tokens")
         completion_details = read(usage, "completion_tokens_details")
         reasoning_tokens = (
             read(completion_details, "reasoning_tokens")

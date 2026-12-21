@@ -80,8 +80,15 @@ ROLEPLAY_LLM_MODEL_API_KEY=sk-xxxxxxxx
 `previous_messages_preserved` 和 `parameters_changed` 均为 `null`，表示尚不能比较，
 不代表前缀损坏。日志中的哈希仅供诊断，不是可恢复的检查点。
 
-结果日志通过 `call_id` 关联请求，通过上游 `request_id` 关联原有 `LLM usage` 日志，
-并记录 `content_chars`、`content_empty`、`content_whitespace_only` 和结束原因。
+请求日志中的 `last_message_chars` 记录最后一条消息的字符数。结果日志通过 `call_id` 关联请求，
+通过上游 `request_id` 关联原有 `LLM usage` 日志，并记录 `content_chars`、`content_empty`、
+`content_whitespace_only` 和结束原因。
+
+排查 Stage 缓存时，可按 `LLM result` 的 `purpose` 分别统计角色对白 `stage_reply` 和导演规划
+`stage_plan`，再用 `turn_index` 区分首轮和续聊。对有缓存统计的请求，累计
+`prompt_cache_hit_tokens` 除以累计 `prompt_tokens` 得到输入命中率。`prompt_cache_miss_tokens`
+是未命中输入量。可从供应商返回的总输入和命中或未命中数量推算另一项，缺少统计时日志记为
+`null`。如果上轮消息完整保留但本轮新增内容很长，先检查最新事件与地图更新量。
 
 ## DeepSeek 最近用量
 

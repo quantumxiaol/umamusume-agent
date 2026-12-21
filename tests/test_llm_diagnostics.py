@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from umamusume_agent.llm_diagnostics import LLMRequestDiagnostics, llm_request_scope
@@ -25,10 +26,28 @@ class LLMRequestDiagnosticsTests(unittest.TestCase):
         self.assertIsNone(records[0]["previous_call_id"])
         self.assertTrue(records[1]["previous_messages_preserved"])
         self.assertEqual(records[1]["common_prefix_messages"], 2)
+        self.assertEqual(records[1]["last_message_chars"], len("private answer"))
         self.assertEqual(records[1]["previous_call_id"], records[0]["call_id"])
         self.assertFalse(records[2]["previous_messages_preserved"])
         self.assertTrue(records[2]["parameters_changed"])
         self.assertNotEqual(records[2]["system_hash"], records[1]["system_hash"])
+        self.assertNotIn("private", "\n".join(logs.output))
+
+    def test_stage_results_attribute_provider_cache_tokens_without_prompt_text(self):
+        diagnostics = LLMRequestDiagnostics()
+        with self.assertLogs("umamusume_agent.llm_diagnostics", level="INFO") as logs:
+            for purpose, usage in [
+                ("stage_plan", {"prompt_tokens": 128, "prompt_cache_hit_tokens": 96, "prompt_cache_miss_tokens": 32}),
+                ("stage_reply", SimpleNamespace(prompt_tokens=200, prompt_tokens_details={"cached_tokens": 150})),
+                ("stage_reply", {"prompt_tokens": 200}),
+            ]:
+                with llm_request_scope(purpose=purpose, turn_index=4):
+                    diagnostics.finish("call", SimpleNamespace(usage=usage), content="private answer", finish_reason="stop")
+        records = [json.loads(line.getMessage().removeprefix("LLM result ")) for line in logs.records]
+        self.assertEqual([
+            (r["purpose"], r["turn_index"], r["prompt_tokens"], r["prompt_cache_hit_tokens"], r["prompt_cache_miss_tokens"])
+            for r in records
+        ], [("stage_plan", 4, 128, 96, 32), ("stage_reply", 4, 200, 150, 50), ("stage_reply", 4, 200, None, None)])
         self.assertNotIn("private", "\n".join(logs.output))
 
     def test_scopes_are_isolated_between_concurrent_calls(self):
