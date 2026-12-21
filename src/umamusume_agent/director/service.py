@@ -666,13 +666,16 @@ class DirectorService:
         stage_context: dict,
         allowed_stage_actor_ids: set[str],
         remote_stage_actor_ids: set[str] | None = None,
+        actor_id: str | None = None,
     ) -> tuple[list[SceneEvent], list[DirectorStageAction]]:
         """Generate the character reply, then let Director stage that reply."""
 
         if not input_events:
             raise ValueError("至少需要一个输入事件")
-        if len(session.character_actor_ids) != 1:
-            raise ValueError("单角色舞台链路要求会话中恰好有一个角色")
+        if actor_id is None and len(session.characters) == 1:
+            actor_id = session.character_actor_ids[0]
+        if actor_id not in session.characters:
+            raise ValueError("单角色舞台回合需要一名已绑定的会话角色")
 
         async with session.lock:
             self._validate_inputs(session, input_events)
@@ -682,7 +685,6 @@ class DirectorService:
                 self._append_input_event(session, item)
                 for item in input_events
             ]
-            actor_id = session.character_actor_ids[0]
             participant = next(
                 item
                 for item in session.participants
@@ -764,11 +766,8 @@ class DirectorService:
             ), capture_prompt_usage() as usage:
                 plan = await self.director_runtime.generate_plan(
                     plan_messages,
-                    allowed_actor_ids=set(session.character_actor_ids),
-                    allowed_target_ids={
-                        session.player.actor_id,
-                        *session.character_actor_ids,
-                    },
+                    allowed_actor_ids={actor_id},
+                    allowed_target_ids={session.player.actor_id, actor_id},
                     fallback_actor_ids=[],
                     allowed_anchor_ids=self._stage_anchor_ids(stage_context),
                     allowed_stage_actor_ids=allowed_stage_actor_ids,

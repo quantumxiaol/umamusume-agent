@@ -148,6 +148,24 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不要替训练员", thread.messages[0]["content"])
         self.assertNotIn("游戏回传", thread.messages[0]["content"])
 
+    async def test_one_binding_in_a_larger_cast_uses_the_bound_speakers_actual_reply(self):
+        sid = await self.start(character_names=["无声铃鹿", "东海帝皇"])
+        body = _turn(sid, client_turn_id="one", world_revision=1,
+                     events=[{"content": "要一起吃饭吗？", "target_actor_ids": ["uma_teio"]}],
+                     actor_bindings=[{"agent_actor_id": "uma_teio", "stage_actor_id": "teio"}],
+                     allowed_actions=["dialogue.say", "activity.invite"])
+        body["live_stage"]["actors"][1] = _actor("teio", "agent")
+        body["live_stage"]["invitation_options"] = [{"kind": "meal", "summary": "今天在食堂吃饭"}]
+        self.plan.return_value = DirectorPlan(stage_actions=[
+            {"type": "activity.invite", "actor_id": "teio", "kind": "meal"},
+        ])
+        result = await self.post("/stage/turn", body)
+        self.assertFalse(self.plan.await_args.kwargs["require_speaker"])
+        self.assertEqual(self.plan.await_args.kwargs["allowed_actor_ids"], {"uma_teio"})
+        self.assertIn("东海帝皇回应", self.plan.await_args.args[0][-1]["content"])
+        self.assertIn("好呀。", self.plan.await_args.args[0][-1]["content"])
+        self.assertEqual([a["type"] for a in result["stage_actions"]], ["activity.invite", "dialogue.say"])
+
     async def test_concurrent_retry_executes_once_and_old_revision_is_echoed(self):
         caps = (await self.client.get("/stage/capabilities")).json()
         for key in ("player_character", "world_revision", "client_turn_id", "allowed_actions",
@@ -433,6 +451,26 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         last = result["stage_actions"][0]
         self.assertEqual(last, {**stop, "action_id": last["action_id"]})
         self.assertEqual((await self.snapshot(sid))["pending_actions"], [last])
+
+    async def test_invitation_and_follow_share_one_confirmation_and_preserve_the_action_budget(self):
+        sid = await self.start()
+        runtime = self.services.stage_director_service.director_runtime
+        del runtime.generate_plan
+        runtime.max_stage_actions = 2
+        invite = {"type": "activity.invite", "actor_id": "suzuka", "kind": "meal"}
+        follow = {"type": "actor.follow", "actor_id": "suzuka", "target_actor_id": "special-week"}
+        face = {"type": "actor.face", "actor_id": "suzuka", "facing": "left"}
+        for first, second in [(invite, follow), (follow, invite)]:
+            runtime.json_runtime = _FakeJsonRuntime([json.dumps({"stage_actions": [
+                {**invite, "kind": "shopping"}, first, second, face,
+            ]})])
+            body = _turn(sid, client_turn_id=first["type"], world_revision=1,
+                         allowed_actions=["activity.invite", "actor.follow", "actor.face", "dialogue.say"])
+            body["live_stage"]["invitation_options"] = [{"kind": "meal", "summary": "在食堂吃饭"}]
+            result = await self.post("/stage/turn", body)
+            self.assertEqual([a["type"] for a in result["stage_actions"]], [first["type"], "actor.face", "dialogue.say"])
+            plan = self.services.stage_sessions[USER_A, sid].director_thread.messages[-1]
+            self.assertNotIn(second["type"], plan["content"])
 
     async def test_planner_can_cancel_a_meal_without_rebooking_it(self):
         caps = (await self.client.get("/stage/capabilities")).json()

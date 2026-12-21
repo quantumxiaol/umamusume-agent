@@ -127,11 +127,18 @@ class DirectorRuntime:
                     ),
                 ):
                     continue
+                # Clients negotiating actions can present one confirmation per turn.
+                # Apply this after validation of earlier proposals, before charging the budget.
+                if (
+                    allowed_stage_action_types is not None
+                    and isinstance(action, (DirectorInviteAction, DirectorFollowAction))
+                    and any(isinstance(a, (DirectorInviteAction, DirectorFollowAction)) for a in stage_actions)
+                ):
+                    continue
                 if isinstance(action, DirectorInviteAction):
                     if (
                         not allowed_stage_action_types or action.type not in allowed_stage_action_types
                         or not invitation_kinds or action.kind not in invitation_kinds
-                        or any(isinstance(a, DirectorInviteAction) for a in stage_actions)
                     ):
                         continue
                     stage_actions.append(DirectorInviteAction(

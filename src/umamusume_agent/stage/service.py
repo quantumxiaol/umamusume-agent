@@ -106,11 +106,12 @@ class StageSceneService:
                 for binding in actor_bindings
             ],
         ]
-        if len(session.character_actor_ids) == 1:
+        if len(binding_by_agent) == 1:
             events, director_actions = await (
                 self.director_service.execute_single_character_stage_turn(
                     session,
                     input_events,
+                    actor_id=next(iter(binding_by_agent)),
                     stage_context=stage_context,
                     allowed_stage_actor_ids=allowed_stage_actor_ids,
                     remote_stage_actor_ids=remote_stage_actor_ids,
