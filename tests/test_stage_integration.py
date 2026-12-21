@@ -151,6 +151,41 @@ def _make_director_service(temp_dir, director_runtime):
 
 
 class StageIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_entity_updates_are_keyed_and_stage_changes_resend_a_snapshot(self):
+        builder = StageDirectorContextBuilder(settings=_Settings)
+        template = _TemplateRepository.get("test_scene")
+        thread = builder.create_thread(template=template, participants=[])
+        timeline = SceneTimeline(initial_state=template.initial_state)
+        stage = _live_stage().model_dump(mode="json", exclude_none=True)
+        stage["actors"][1]["following_actor_id"] = "trainer"
+        stage["actors"].extend({"actor_id": f"npc-{n}", "tile": {"x": n, "y": 1}} for n in range(20))
+
+        def send():
+            previous = thread.snapshot()
+            builder.append_stage_turn(thread, timeline=timeline, stage_context=stage)
+            self.assertEqual(thread.messages[:-1], previous)
+            return json.loads(thread.messages[-1]["content"])
+
+        self.assertEqual(send()["live_stage"], stage)
+        stage["actors"].reverse()
+        self.assertNotIn("live_stage_patch", send())
+        stage["actors"][0]["tile"]["x"] = 18
+        stage["actors"][-2].pop("following_actor_id")
+        stage["actors"].pop(1)
+        stage["actors"].append({"actor_id": "new", "tile": {"x": 10, "y": 2}})
+        stage["anchors"][0]["available_slots"] = []
+        changed = send()["live_stage_patch"]
+        self.assertEqual(changed, {
+            "actors_by_id": {
+                "npc-19": {"tile": {"x": 18, "y": 1}}, "npc-18": None,
+                "uma_a": {"following_actor_id": None}, "new": stage["actors"][-1],
+            },
+            "anchors_by_id": {"garden_bench": {"available_slots": []}},
+        })
+        self.assertNotIn("live_stage_patch", send())
+        stage["stage_id"] = "another-campus"
+        self.assertEqual(send()["live_stage"], stage)
+
     def test_stage_context_updates_only_changed_fields_and_keeps_one_system_message(self):
         builder = StageDirectorContextBuilder(settings=_Settings, max_speakers=2)
         template = _TemplateRepository.get("test_scene")

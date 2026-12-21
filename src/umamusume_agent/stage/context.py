@@ -41,15 +41,55 @@ operation=book 表示新约。move、cancel 分别表示玩家提出改约、取
 stage_actions 的 actor_id 使用 actor_bindings 中的 stage_actor_id。本地角色必须是 live_stage.actors 中 control_owner=agent 的真实角色；remote_actors 是已绑定但身处其他 scene 的缺席角色，没有当前场景 tile，不得伪造坐标，也不得作为当前场景的 target_actor_id。
 logical_actor_bindings 显式给出对话身份与实时舞台身份的对应关系；其中 logical_actor_id=player 是玩家。玩家身份以 cast 为准，不能列入 speakers，不能控制其行动。
 若 live_stage 带 allowed_actions，只从其中选择本轮可用动作。未返回执行回执前，移动是提议，不能把抵达、跟随或跨区当作事实。游戏的当前地图和动作结果优先于上轮计划。
+prior_events 是上次规划后已结束的回合，仅供理解前情。只根据 new_events 提出本轮动作，不补做历史请求。
 同一 scene 内明确要去某个地点或物体时使用 actor.move_to，只使用真实 Anchor 与 Slot，不使用坐标。同一 scene 内“过来”“到我身边”“走到玩家身旁”等相对角色移动必须使用 actor.approach，target_actor_id 使用 logical_actor_bindings 对应的当前 live_stage Actor ID；即使目标角色附近有 Anchor，也绝不能用 actor.move_to(附近 Anchor) 代替 actor.approach。
 前往另一 scene 的目的地使用 actor.travel_to_scene。target_scene_id 只能来自 travel_destinations，提供 target_spawn_id 时只能来自该 scene 的 spawn_ids；不得从 Anchor 名称、描述或附近地点猜测 Scene ID，也不要用 move_to 代替跨图旅行。本地角色与 remote_actors 都可以执行旅行。
 对 remote_actors 中缺席角色的“快过来”“到我身边”用 actor.approach 表达召回，“跟着我”“和我一起走”用 actor.follow 表达召回，target_actor_id 必须是当前 live_stage.actors 中的真实角色；前端会先 travel 再执行本地 approach/follow。不要为缺席角色输出 move_to、face、face_actor、stop、stop_follow 等本地动作。
 “跟着我走”“跟随某人”等要求目标继续移动后仍追随的指令使用 actor.follow；同图“停止跟随”“别跟着我”使用 actor.stop_follow。actor.approach 只表示走近一次，不表示持续跟随。live_stage 中 following_actor_id 非空表示角色当前已经处于跟随模式，避免无意义地重复启用。
 当游戏明确提供玩家同行选项时，只有当前同学愿意现在跟随玩家时才用 actor.follow。目标取 control_owner 为 player 的真实舞台 actor_id。道别时可用 actor.stop_follow。未来邀约不能触发立即同行，拒绝、假设、回忆和闲聊不改变队伍。同行与 activity.invite 每轮合计最多提议一项，等待玩家确认和游戏回执。
 需要同图角色在原地转向某人、看向某人时使用 actor.face_actor，不要根据坐标自行猜测 actor.face 的绝对方向。actor.approach 到达后会自动面向目标，不需要再追加 face 动作。
-live_stage 是完整舞台快照。后续 live_stage_patch 只列出变化的顶层字段，数组整体替换，null 表示移除，其余沿用上轮状态。
+live_stage 是完整舞台快照。后续 live_stage_patch 只列出变化，数组整体替换，null 表示移除，其余沿用上轮状态。
+其中 actors_by_id 按 actor_id、anchors_by_id 按 id 更新对应条目。已有条目只合并列出的字段，新条目整体加入，ID 对应 null 表示移除该条目。
 角色对白不放进 stage_actions，服务会在角色回复生成后追加 dialogue.say；remote_actors 也可以正常回复。
 JSON 顶层格式与普通导演计划相同，但必须额外包含 \"stage_actions\": []。"""
+
+
+def _stage_template(template: SceneTemplate) -> dict[str, Any]:
+    # The initial state and opening are already delivered as state and events.
+    # A generated custom template ID is storage metadata, unique even on recovery.
+    exclude = {"initial_state", "opening_narration"}
+    if template.template_id.startswith("custom_"):
+        exclude.add("template_id")
+    return template.model_dump(mode="json", exclude=exclude)
+
+
+def _changes(previous: dict, current: dict) -> dict:
+    patch = {k: v for k, v in current.items() if k not in previous or previous[k] != v}
+    patch.update({k: None for k in previous if k not in current})
+    return patch
+
+
+def _live_stage_patch(previous: dict, current: dict) -> dict:
+    patch = _changes(previous, current)
+    for field, key in (("actors", "actor_id"), ("anchors", "id")):
+        before, after = previous.get(field), patch.get(field)
+        if not before or not after:
+            continue
+        # Older snapshots with unkeyed entries still use whole-list replacement.
+        if not all(isinstance(item, dict) and key in item for item in (*before, *after)):
+            continue
+        old = {item[key]: item for item in before}
+        new = {item[key]: item for item in after}
+        if old.keys().isdisjoint(new):
+            continue
+        updates = _changes(old, new)
+        for entry_id, item in updates.items():
+            if entry_id in old and item is not None:
+                updates[entry_id] = _changes(old[entry_id], item)
+        del patch[field]
+        if updates:
+            patch[f"{field}_by_id"] = updates
+    return patch
 
 
 class StageDirectorContextBuilder(DirectorContextBuilder):
@@ -61,7 +101,6 @@ class StageDirectorContextBuilder(DirectorContextBuilder):
         story_outline: str = "",
     ) -> PromptThread:
         static_context = {
-            "scene_template": template.model_dump(mode="json"),
             "cast": _cast_payload(participants),
             "schedulable_actor_ids": [
                 item.actor.actor_id
@@ -70,6 +109,7 @@ class StageDirectorContextBuilder(DirectorContextBuilder):
                 and item.actor.actor_type in {"umamusume", "npc"}
             ],
             "max_speakers_per_turn": self.max_speakers,
+            "scene_template": _stage_template(template),
             "optional_story_outline": story_outline.strip() or None,
         }
         content = (
@@ -101,17 +141,18 @@ class StageDirectorContextBuilder(DirectorContextBuilder):
             if action_only
             else "为当前最新事件制定一次导演与舞台计划。"
         )
-        packet = {
-            **scene_state_update(thread, timeline.state),
-            "new_events": _event_packet(events),
-            "instruction": instruction,
-        }
+        packet = scene_state_update(thread, timeline.state)
+        if events and events[0].turn_index < events[-1].turn_index:
+            latest = events[-1].turn_index
+            packet["prior_events"] = _event_packet([e for e in events if e.turn_index < latest])
+            events = [e for e in events if e.turn_index == latest]
+        packet["new_events"] = _event_packet(events)
+        packet["instruction"] = instruction
         previous = thread.last_live_stage
-        if previous is None or previous.get("scene_id") != stage_context.get("scene_id"):
+        if previous is None or any(previous.get(key) != stage_context.get(key) for key in ("stage_id", "scene_id")):
             packet["live_stage"] = stage_context
         else:
-            patch = {k: v for k, v in stage_context.items() if k not in previous or previous[k] != v}
-            patch.update({k: None for k in previous if k not in stage_context})
+            patch = _live_stage_patch(previous, stage_context)
             if patch:
                 packet["live_stage_patch"] = patch
         thread.last_live_stage = deepcopy(stage_context)
@@ -143,9 +184,9 @@ class StageCharacterContextBuilder(CharacterSceneContextBuilder):
     ) -> PromptThread:
         cast = _cast_payload(participants)
         scene = {
-            "scene_template": template.model_dump(mode="json"),
             "cast": cast,
             "current_actor_id": character.id,
+            "scene_template": _stage_template(template),
         }
         content = (
             f"{character.get_system_prompt()}\n\n{_STAGE_REPLY_RULES}\n\n{_STAGE_REPLY_FORMAT}\n\n"

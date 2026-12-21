@@ -78,7 +78,9 @@ class StageSceneService:
         }
         live_stage_actor_ids = {actor.actor_id for actor in live_stage.actors}
         remote_stage_actor_ids = allowed_stage_actor_ids - live_stage_actor_ids
-        stage_context = live_stage.model_dump(mode="json")
+        # Pathfinding belongs to the game. Keep the full request for replay
+        # checks, but never serialize its route graph into the model context.
+        stage_context = live_stage.model_dump(mode="json", exclude={"activity_paths"}, exclude_none=True)
         if "activity.invite" not in (allowed_actions or []):
             stage_context.pop("invitation_options", None)
         if allowed_actions is not None:

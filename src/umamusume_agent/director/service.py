@@ -743,6 +743,12 @@ class DirectorService:
             thread.last_seen_sequence = reply_event.sequence
             events.append(reply_event)
 
+            # The single-speaker director only proposes actions. Defer unread
+            # events until the next turn that actually allows such a proposal.
+            allowed = stage_context.get("allowed_actions")
+            if allowed is not None and set(allowed) <= {"dialogue.say"}:
+                return events, []
+
             append_stage_turn = getattr(
                 self.director_context_builder,
                 "append_stage_turn",

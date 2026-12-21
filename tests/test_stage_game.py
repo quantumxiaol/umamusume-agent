@@ -121,6 +121,10 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("特别周", director)
         await self.post("/stage/turn", _turn(sid))
         messages = self.reply.await_args.args[0].messages
+        first_reply = self.reply.await_args_list[0].args[0].messages
+        first_plan = self.plan.await_args_list[0].args[0]
+        self.assertEqual(messages[:len(first_reply)], first_reply)
+        self.assertEqual(self.plan.await_args.args[0][:len(first_plan)], first_plan)
         self.assertIn("特别周", messages[0]["content"])
         packet = json.loads(messages[-1]["content"])
         self.assertIn("特别周", packet["director_instruction_for_this_reply"]["intent"])
@@ -147,6 +151,27 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         thread = self.services.director_sessions[USER_A, other].actor_threads["uma_suzuka"]
         self.assertIn("不要替训练员", thread.messages[0]["content"])
         self.assertNotIn("游戏回传", thread.messages[0]["content"])
+
+    async def test_custom_scene_system_prefix_is_independent_of_generated_ids_and_clock(self):
+        sessions = []
+        for clock in ("08:10", "08:15"):
+            sid = await self.start(custom_scene={
+                "name": "大厅", "initial_state": {"location": "大厅", "time": clock},
+                "opening_narration": "铃声响起。",
+            })
+            sessions.append(self.services.stage_sessions[USER_A, sid])
+            body = _turn(sid)
+            body["live_stage"]["activity_paths"] = [{"path": "client-only-path"}]
+            await self.post("/stage/turn", body)
+            for messages in (self.reply.await_args.args[0].messages, self.plan.await_args.args[0]):
+                packet = json.loads(messages[-1]["content"])
+                self.assertEqual(packet["current_scene_state"]["time"], clock)
+                self.assertIn("铃声响起", messages[-1]["content"])
+                self.assertNotIn("client-only-path", messages[-1]["content"])
+        first, second = sessions
+        self.assertNotEqual(first.template.template_id, second.template.template_id)
+        self.assertEqual(first.director_thread.messages[0], second.director_thread.messages[0])
+        self.assertEqual(first.actor_threads["uma_suzuka"].messages[0], second.actor_threads["uma_suzuka"].messages[0])
 
     async def test_one_binding_in_a_larger_cast_uses_the_bound_speakers_actual_reply(self):
         sid = await self.start(character_names=["无声铃鹿", "东海帝皇"])
@@ -220,13 +245,20 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("大厅长椅", result["events"][0]["content"])
         self.assertEqual(result["events"][0]["actor"]["actor_id"], "narrator")
         self.assertIn("玩家已经离开大厅", self.reply.await_args.args[0].messages[-1]["content"])
-        self.assertIn("玩家已经离开大厅", self.plan.await_args.args[0][-1]["content"])
-        self.assertIn('"allowed_actions":[]', self.plan.await_args.args[0][-1]["content"])
         self.assertEqual((await self.snapshot(sid))["pending_actions"], [])
         self.assertEqual(await self.post("/stage/turn", next_turn), result)
         self.assertEqual(await self.post("/stage/turn", request), one)
         await self.post("/stage/turn", {**next_turn, "client_turn_id": "reused"}, 409)
+        speech = await self.post("/stage/turn", _turn(sid, allowed_actions=["dialogue.say"]))
+        self.assertEqual([a["type"] for a in speech["stage_actions"]], ["dialogue.say"])
+        self.plan.assert_awaited_once()
+        await self.post("/stage/turn", _turn(sid, events=[{"content": "回来啦。"}]))
         self.assertEqual(self.plan.await_count, 2)
+        packet = json.loads(self.plan.await_args.args[0][-1]["content"])
+        self.assertIn("玩家已经离开大厅", str(packet["prior_events"]))
+        self.assertNotIn("玩家已经离开大厅", str(packet["new_events"]))
+        self.assertIn("回来啦。", str(packet["new_events"]))
+        self.assertIsNone(packet["live_stage_patch"]["allowed_actions"])
 
     async def test_parse_failure_preserves_receipts_and_allows_retry_without_a_second_plan(self):
         sid = await self.start()
