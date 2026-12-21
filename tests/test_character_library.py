@@ -23,8 +23,19 @@ def test_runtime_character_prompt_and_reference_bundle(path):
     config.character_dir = path.parent
     prompt = (path.parent / 'prompt.md').read_text(encoding='utf-8').strip()
     assert config.get_system_prompt() == prompt
-    assert prompt.startswith('# 角色扮演提示词：')
-    assert '扮演主体是' in prompt
+    heading, _, body = prompt.partition('\n')
+    names = {config.name_zh, config.name_jp, config.name_en} - {''}
+    assert heading.startswith('# ') and '角色扮演' in heading
+    assert any(name in heading for name in names), '标题与角色卡不符'
+    # Some titles use a different Chinese translation alongside the canonical English name.
+    title_name = heading.removeprefix('# ').removeprefix('角色扮演提示词：').partition('（')[0].strip()
+    if title_name:
+        names.add(title_name)
+    intro = re.split(r'[。；，\n]', body[:600])
+    assert any(
+        re.search(r'扮演|你.*(?:身份|是|作为|饰演)', clause) and any(name in clause for name in names)
+        for clause in intro
+    ), '开头缺少与角色卡对应的扮演身份'
     assert not re.search(r'提示词使用说明|将以上内容.*输入|提示词结束|<START>|\{\{(?:char|user)\}\}', prompt)
     assert len(re.findall(r'^## ', prompt, re.M)) >= 6
     if not config.voice_config.no_voice:

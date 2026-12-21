@@ -38,3 +38,7 @@ def test_settings(root: Path | None = None, **overrides):
         )
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+# Imported by multiple test modules as a settings factory.
+test_settings.__test__ = False

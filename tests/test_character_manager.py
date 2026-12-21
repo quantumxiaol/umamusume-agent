@@ -3,7 +3,6 @@
 """
 
 import sys
-import asyncio
 from pathlib import Path
 
 # 添加项目根目录到路径
@@ -12,11 +11,11 @@ sys.path.insert(0, str(project_root))
 
 from src.umamusume_agent.character import CharacterManager
 
-async def test_character_manager():
+def test_character_manager():
     """测试角色管理器基本功能"""
     print("=== Character Manager Test ===\n")
     
-    manager = CharacterManager()
+    manager = CharacterManager(str(project_root / "characters"))
     
     print("1. 检查角色目录...")
     print(f"  角色目录: {manager.characters_dir}")
@@ -32,15 +31,14 @@ async def test_character_manager():
         print("  暂无缓存角色")
     
     print("\n3. 测试缓存检查...")
-    test_names = ["特别周", "无声铃鹿", "东海帝王"]
+    test_names = ["特别周", "无声铃鹿", "东海帝皇"]
     for name in test_names:
         exists = manager.character_exists(name)
         print(f"  {name}: {'✓ 存在' if exists else '✗ 不存在'}")
+        assert name in characters and exists
     
     print("\n测试完成！")
-    return True
 
 if __name__ == "__main__":
-    success = asyncio.run(test_character_manager())
-    sys.exit(0 if success else 1)
+    test_character_manager()
 
