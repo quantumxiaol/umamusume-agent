@@ -10,16 +10,18 @@ short_description: FastAPI backend for Umamusume roleplay chat.
 
 # Umamusume Agent
 
-赛马娘角色人格模拟、多角色剧情对话与可选日语配音。
+赛马娘单角色对话、多角色剧情与校园 RPG 互动，可选日语配音。
+
+- [Agent 对话体验](https://quantumxiaol.github.io/umamusume-agent/) · 选择一位角色聊天，或进入导演模式编排多人剧情。
+- [试玩《马娘乐园》](https://quantumxiaol.github.io/umamusume-agent-stage/) · 在《特雷森学园 · 春日物语》里探索校园，靠近学生或教职员互动，按 **T** 打开「自由交谈」。
 
 ![Umamusume Agent 界面预览](resources/png/example.png)
 
-[Agent 对话体验](https://quantumxiaol.github.io/umamusume-agent/)
-供体验，无TTS，不作为长期服务承诺，随着成本的攀升可能停止提供服务。
+线上体验暂未开启 TTS。模型调用会产生费用，体验服务可能随成本变化而暂停。
 
 注意，当前后端采用 DeepSeek V4 Flash，通过稳定前缀和增量追加上下文，尽可能复用供应商缓存。如果要体验，尽量在波谷时间（非工作日工作时间），我可以节省一些开支。
 
-对于长期使用体验，建议自己在 github 和 hugging face 分别fork本项目，接入自己的[DeepSeek API](https://api-docs.deepseek.com/zh-cn/)，搭建属于自己的服务，确保服务稳定和数据安全，参见[搭建流程](./docs/deployment.md)。
+长期使用可以接入自己的 [DeepSeek API](https://api-docs.deepseek.com/zh-cn/)，在[本地运行](#环境准备)或[自行部署](docs/deployment.md)。打算复制 Hugging Face Space 时，请先确认[账号要求](#hugging-face-账号要求)。
 
 也可安装 [DeepSeek Harness 插件](./docs/harness.md)，在 Harness 原生界面使用自己的模型/API 进行单角色文字对话。角色与记忆逻辑在本机运行，无需部署后端；第一版支持角色选择、事件队列、停止、重生成、历史恢复及用量统计。安装方法见链接，导演模式与配音暂未接入插件。
 
@@ -51,6 +53,7 @@ short_description: FastAPI backend for Umamusume roleplay chat.
 - **场景历史**：导演场景保存在当前浏览器，HF 丢失内存和临时文件后仍可恢复。
 - **剧情纪念册**：导演场景支持复制/下载 Markdown，留存完整公开剧情（阅读用，不用于恢复历史）。
 - **手动重生成**：可在原位替换导演场景最后一条角色回复，保留事件顺序和 revision。
+- **Stage 演出模式**通过 [Stage API](docs/stage_api.md) 为独立游戏前端生成对白。角色可以提议移动、同行或一起参加活动，游戏负责执行动作、管理日程和保存进度。
 - **异步 TTS**：只处理校验成功的新角色对白；不配音动作、环境、旁白或解析错误提示。
 - **前缀复用**：导演、每位角色和 TTS 翻译分别维护稳定线程，便于供应商前缀缓存命中。
 - **DeepSeek 最近用量**：按当前浏览器展示本实例内的缓存输入、未缓存输入、输出与推理 token，不包括账户余额。
@@ -62,6 +65,7 @@ short_description: FastAPI backend for Umamusume roleplay chat.
 
 - GitHub：[quantumxiaol/umamusume-agent](https://github.com/quantumxiaol/umamusume-agent)
 - Hugging Face：[quantumxiaol/umamusume-agent](https://huggingface.co/spaces/quantumxiaol/umamusume-agent)
+- 《马娘乐园》独立前端 [quantumxiaol/umamusume-agent-stage](https://github.com/quantumxiaol/umamusume-agent-stage)
 - 角色人格数据：[umamusume-agent-prompt](https://github.com/quantumxiaol/umamusume-agent-prompt)
 - 角色音色数据：[umamusume-voice-data](https://github.com/quantumxiaol/umamusume-voice-data)
 - 中文 TTS 后端：[quantumxiaol/index-tts](https://github.com/quantumxiaol/index-tts)
@@ -144,7 +148,7 @@ pnpm install --frozen-lockfile
 `characters/`；文件格式见 [角色数据说明](docs/project_structure.md#角色数据)。
 
 修改 `prompt.md` 后，用 `python scripts/update_characters.py prompts --character almond_eye --apply`
-同步到运行时读取的 JSON。预览、批量更新和参考音频合并见 [角色更新说明](docs/character_updates.md)。
+同步到运行时读取的 JSON。去掉 `--apply` 可先预览变更。批量更新和参考音频合并的参数见[更新脚本](scripts/update_characters.py)，也可运行 `python scripts/update_characters.py --help` 查看。
 
 ## 配置
 
@@ -248,27 +252,34 @@ Fish Speech 请求、MCP 工具、翻译重试、取消和临时音频见
 
 当前生产结构：
 
-- GitHub Pages：Vue 静态前端
+- GitHub Pages 分别发布本仓库的 Vue 对话前端和独立仓库的 Stage 游戏前端。
 - Hugging Face Docker Space：FastAPI 后端，端口 `7860`
 - 前端 API：`https://quantumxiaol-umamusume-agent.hf.space`
 - 生产 TTS：关闭（`VITE_ENABLE_TTS=false`、`ENABLE_TTS=false`）
 
-完整的 Fork 自部署教程包含：
+### Hugging Face 账号要求
+
+本项目的 FastAPI 后端使用 **Docker Space**。截至 2026 年 12 月，在 **CPU Basic** 上创建 Gradio 或 Docker Space，个人账号需要 [PRO（每月 9 美元）](https://huggingface.co/pricing)，组织需要 Team 或 Enterprise。**复制 Space 也算新建**。CPU Basic 硬件本身仍免收小时费。详见 [HF Spaces 创建和复制规则](https://huggingface.co/docs/hub/en/spaces-overview)。
+
+免费个人账号可以创建 Static Space。已验证邮箱且注册超过 30 天的信誉良好账号，还可以免费托管最多 **2 个 [ZeroGPU Gradio Space](https://huggingface.co/docs/hub/en/spaces-zerogpu)**。这两种方式都不能直接运行本仓库的 Docker 后端。
+
+如果已有可用的 Docker Space，建议直接更新原仓库。HF 的[管理文档](https://huggingface.co/docs/huggingface_hub/en/guides/manage-spaces)列出了新建、复制和迁移的订阅要求，未承诺旧 Space 永久豁免。删除后重建会按新建规则检查。
+
+### 自部署指南
+
+[GitHub Pages + Hugging Face Space 部署教程](docs/deployment.md)涵盖以下内容。
 
 - 百炼/Qwen 或 DeepSeek API 开通
 - HF Variables 和 Secrets
 - GitHub Pages 工作流参数
 - `API_ACCESS_KEY` 两端配对
 - GitHub/HF 双仓库更新
-- 常见 401、404 和 Space 休眠问题
+- 常见 401、402、404 和 Space 休眠问题
 
-请阅读 [GitHub Pages + Hugging Face Space 部署](docs/deployment.md)。
+## Stage 进展
 
-## TODO
-
-- [ ] 完善 Stage 演出模式及独立舞台前端接入。
-- [ ] 上线《马娘乐园》。
-
+- [x] 完成 Stage 演出模式与独立舞台前端的接入。
+- [x] 上线[《马娘乐园》](https://quantumxiaol.github.io/umamusume-agent-stage/)，支持自由交谈、同行和活动邀约。
 
 ## 文档
 
@@ -277,6 +288,7 @@ Fish Speech 请求、MCP 工具、翻译重试、取消和临时音频见
 - [单角色 Runtime 架构](docs/dialogue_architecture.md)
 - [单角色长历史压缩与恢复](docs/dialogue_memory.md)
 - [多角色导演模式](docs/director_mode_v1.md)
+- [Stage API 与游戏接入](docs/stage_api.md)
 - [TTS、MCP 与 Fish Speech](docs/tts_pipeline.md)
 - [GitHub Pages + HF Space 部署](docs/deployment.md)
 - [角色数据与项目结构](docs/project_structure.md)

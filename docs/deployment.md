@@ -2,7 +2,7 @@
 
 本项目的生产形态分为两部分：
 
-- GitHub Pages 发布 `frontend/` 静态前端。
+- GitHub Pages 发布本仓库的 `frontend/` 对话前端。《马娘乐园》由[独立的 Stage 仓库](https://github.com/quantumxiaol/umamusume-agent-stage)部署，使用同一后端。本文的 Pages 工作流只发布对话前端。
 - Hugging Face Docker Space 通过根目录 `app.py`、`Dockerfile` 和
   `docker-entrypoint.sh` 运行 FastAPI 后端。
 
@@ -13,8 +13,21 @@ GitHub Pages: VITE_ENABLE_TTS=false
 Hugging Face: ENABLE_TTS=false
 ```
 
-后端依赖外部 OpenAI 兼容 LLM API，所以 HF Space 本身只需 CPU 运行 API
-和会话服务；不在 Space 内运行角色大模型。
+后端调用外部 OpenAI 兼容 LLM API，Space 只需 CPU 运行 API 和会话服务。
+
+## 部署前确认账号权限
+
+本教程使用 **Docker Space + CPU Basic**。Hugging Face 已于 [2026 年 7 月 21 日更新创建规则文档](https://github.com/huggingface/hub-docs/pull/2624)。CPU Basic 免收硬件小时费，但在这类硬件上新建、复制或迁移 Docker Space 时，HF 会检查目标账号的订阅。
+
+| 部署方式 | 账号要求 | 能否直接运行本项目后端 |
+| --- | --- | --- |
+| CPU Basic 上的 Docker 或 Gradio Space | 个人订阅 [PRO（每月 9 美元）](https://huggingface.co/pricing)，组织订阅 Team 或 Enterprise | 选择 Docker 即可 |
+| [Static Space](https://huggingface.co/docs/hub/en/spaces-sdks-static) | 所有账号均可免费创建 | 只能托管静态页面 |
+| [ZeroGPU 上的 Gradio Space](https://huggingface.co/docs/hub/en/spaces-zerogpu) | 信誉良好的免费个人账号可托管最多 2 个，需已验证邮箱且注册超过 30 天 | ZeroGPU 只支持 Gradio，无法直接运行本仓库的 Dockerfile |
+
+如果**已有的 Docker Space 仍能正常构建和运行**，建议直接[更新原仓库](#4-github-与-hf-代码同步)。[HF 管理文档](https://huggingface.co/docs/huggingface_hub/en/guides/manage-spaces)没有说明所有旧 Space 都要补订阅，也没有承诺永久豁免。删除后重建、复制到其他账号都要按当前规则检查。
+
+如果**不打算订阅**，可以先[在本地运行](../README.md#环境准备)，也可以自行托管 FastAPI，将前端的 `VITE_API_BASE_URL` 指向自己的 HTTPS 后端。若选择 HF 的按量付费硬件（例如 CPU Upgrade），只需配置付款方式并预充值，硬件费用另计。
 
 ## 当前项目地址
 
@@ -86,9 +99,9 @@ ROLEPLAY_LLM_MODEL_API_KEY=sk-xxxxxxxx
 
 ## 2. 部署 Hugging Face 后端
 
-### 创建 Space
+### 新建或复制 Space
 
-建议从原 Space 选择 **Duplicate this Space**，所有者选 `username`，并保留：
+确认目标账号符合[账号要求](#部署前确认账号权限)后，可在[原 Space](https://huggingface.co/spaces/quantumxiaol/umamusume-agent) 选择 **Duplicate this Space**，所有者选 `username`。根据 [HF 复制规则](https://huggingface.co/docs/hub/en/spaces-overview#duplicating-a-space)，复制会创建新的 Space。请检查以下设置。
 
 - SDK：Docker
 - App port：`7860`
@@ -149,7 +162,7 @@ curl -H "X-API-Key: <YOUR_API_ACCESS_KEY>" \
   https://username-umamusume-agent.hf.space/capabilities
 ```
 
-HF 免费硬件可能休眠，首次请求需要等待唤醒。Space 内存和本地文件也不是
+CPU Basic 可能在空闲后休眠，首次请求需要等待唤醒。Space 内存和本地文件也不是
 永久存储；导演模式使用当前浏览器的公开场景快照完成灾难恢复。
 
 ## 3. 部署 GitHub Pages 前端
@@ -250,7 +263,8 @@ Secret。只有自己增加同步 Action 时，才应把 HF Token 保存为 GitH
 - Pages 仍请求原作者 HF：`VITE_API_BASE_URL` 未改，或 Pages Action 没有重新运行。
 - Pages 空白或资源 `404`：`VITE_BASE_PATH` 与 GitHub 仓库名不一致。
 - Pages API 返回 `401` 时，检查 HF `API_ACCESS_KEY` 和 GitHub `VITE_API_ACCESS_KEY` 是否一致。如果只有私人接口返回 `401`，确认 Pages 已更新到会发送 `X-User-Token` 的版本。
-- 首次请求超时、稍后恢复：HF 免费 Space 可能正在唤醒。
+- 在 CPU Basic 上新建、复制或迁移 Space 时遇到 `402 Payment Required`，先核对目标账号或组织的[订阅资格](#部署前确认账号权限)。此时无需更换模型 API Key。
+- 首次请求超时、稍后恢复时，可能是 CPU Basic 上的 Space 正在唤醒。
 
 ## 生产 TTS
 
