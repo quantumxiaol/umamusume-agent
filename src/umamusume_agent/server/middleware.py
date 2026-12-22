@@ -52,6 +52,7 @@ def install_api_protection(app: FastAPI, *, settings) -> None:
         "/director/turn",
         "/director/turn_stream",
         "/stage/turn",
+        "/stage/letter",
     }
     client_buckets: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
     global_buckets: dict[str, deque[float]] = {'default': deque(), 'chat': deque()}

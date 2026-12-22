@@ -112,6 +112,9 @@ class HttpMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(denied.status_code, 429)
                 self.assertEqual(denied.json()['limit_scope'], 'global_concurrency')
                 self.assertEqual(denied.headers['retry-after'], '1')
+                letter = await client.post('/stage/letter', headers=fixtures.AUTH_B, json={})
+                self.assertEqual(letter.status_code, 429)
+                self.assertEqual(letter.json()['limit_scope'], 'global_concurrency')
                 self.assertEqual((await client.get('/sessions', headers=fixtures.AUTH_B)).status_code, 200)
             finally:
                 stream.cancel()

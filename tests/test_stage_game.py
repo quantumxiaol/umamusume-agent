@@ -102,6 +102,23 @@ class StageGameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 200, result.text)
         return result.json()
 
+    async def test_letter_is_text_only_and_creates_no_session(self):
+        data = {"recipient": "无声铃鹿", "sender": "特别周", "topic": "日常问候",
+                "body": "明天见！", "gift": "粉玫瑰", "memory": "在花坛旁散步"}
+        self.reply.return_value = StructuredReply(dialogue="收到了。", action="跑去操场")
+        capabilities = (await self.client.get("/stage/capabilities")).json()
+        self.assertEqual(capabilities["letter_reply"], 1)
+        self.assertEqual(await self.post("/stage/letter", data), {"text": "收到了。"})
+        self.assertFalse(self.services.stage_sessions)
+        self.reply.assert_awaited_once()
+        self.plan.assert_not_awaited()
+        messages = self.reply.await_args.args[0].messages
+        self.assertEqual(json.loads(messages[-1]["content"]), data)
+        self.assertNotIn("明天见！", messages[0]["content"])
+        for bad in ({"body": " "}, {"body": "信" * 101}, {"recipient": "../x"}, {"actions": []}):
+            await self.post("/stage/letter", {**data, **bad}, expected=422)
+        self.reply.assert_awaited_once()
+
     async def test_student_identity_is_canonical_and_not_schedulable(self):
         original = self.cards["无声铃鹿"].get_system_prompt()
         sid = await self.start()

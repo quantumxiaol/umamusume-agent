@@ -13,6 +13,7 @@ from ..director.models import SceneEvent
 from ..director.service import DirectorService, StageReplyError
 from ..director.session import SceneSession
 from ..llm_usage import DeepSeekUsageTracker
+from ..stage.letters import StageLetterRequest, write_letter
 from ..stage.models import (
     ACTION_TYPES,
     CreateStageSessionRequest,
@@ -85,6 +86,7 @@ def create_stage_router(
             "activity_invites": 1,
             "invitation_planner": 1,
             "session_recovery": 1,
+            "letter_reply": 1,
             "replay_window": REPLAY_LIMIT,
             "pending_action_limit": PENDING_LIMIT,
         }
@@ -121,6 +123,22 @@ def create_stage_router(
     @router.get("/sessions/{session_id}")
     async def get_session(session_id: str, owner: Owner) -> dict[str, Any]:
         return snapshot(lookup(owner, session_id))
+
+    @router.post("/letter")
+    async def stage_letter(request: StageLetterRequest, owner: Owner) -> dict[str, str]:
+        scope = (
+            usage_tracker.operation(user_uuid=owner, feature="stage_letter")
+            if usage_tracker is not None else nullcontext()
+        )
+        try:
+            with scope:
+                return {"text": await write_letter(director_service, request)}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="未找到收信人") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="信件格式无效") from exc
+        except Exception as exc:
+            raise _translate_exception(exc) from exc
 
     @router.post("/turn")
     async def stage_turn(request: StageTurnRequest, owner: Owner) -> dict[str, Any]:
